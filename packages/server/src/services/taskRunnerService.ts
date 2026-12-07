@@ -8,6 +8,7 @@ import type { AppDatabase } from '../db/database.js';
 import type { TaskService } from './taskService.js';
 import type { NotificationService } from './notificationService.js';
 import { isL3Forbidden } from './watchdogService.js';
+import { resolveAgyCliPath, resolveCodexCliPath } from '../utils/exec.js';
 
 export interface DispatchTaskInput {
   taskId?: string;
@@ -84,7 +85,15 @@ export function getPresetWorkspaces(
 
   add(path.basename(cwd) || 'Current Workspace', cwd);
 
-  for (const parent of [path.join(homeDir, 'projects'), path.join(homeDir, 'workspace')]) {
+  const scanParents = [
+    path.join(homeDir, 'projects'),
+    path.join(homeDir, 'workspace'),
+    ...(process.env.AGENTHUB_WORKSPACE_ROOTS ?? '')
+      .split(path.delimiter)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  ];
+  for (const parent of scanParents) {
     if (!fs.existsSync(parent)) continue;
     try {
       for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
@@ -139,24 +148,35 @@ export class TaskRunnerService {
     const homeDir = os.homedir();
     const nodeBinDir = path.dirname(process.execPath);
     const cwd = fs.existsSync(params.workspacePath) ? params.workspacePath : homeDir;
-    const extraPath = [
-      nodeBinDir,
-      path.join(homeDir, '.local', 'bin'),
-      '/Applications/Orca.app/Contents/Resources/bin',
-      '/opt/homebrew/bin',
-      '/usr/local/bin',
-      '/usr/bin',
-      '/bin',
-    ].join(':');
+    const extraDirs =
+      process.platform === 'win32'
+        ? [
+            nodeBinDir,
+            process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'agy', 'bin') : '',
+            process.env.LOCALAPPDATA
+              ? path.join(process.env.LOCALAPPDATA, 'Programs', 'orca', 'resources', 'bin')
+              : '',
+            process.env.APPDATA ? path.join(process.env.APPDATA, 'npm') : '',
+          ].filter(Boolean)
+        : [
+            nodeBinDir,
+            path.join(homeDir, '.local', 'bin'),
+            '/Applications/Orca.app/Contents/Resources/bin',
+            '/opt/homebrew/bin',
+            '/usr/local/bin',
+            '/usr/bin',
+            '/bin',
+          ];
+    const extraPath = extraDirs.join(path.delimiter);
     const env = {
       ...process.env,
-      PATH: `${extraPath}:${process.env.PATH ?? ''}`,
+      PATH: `${extraPath}${path.delimiter}${process.env.PATH ?? ''}`,
     };
 
     if (params.runtime === 'codex') {
-      const codexBin = path.join(nodeBinDir, 'codex');
-      const cmd = fs.existsSync(codexBin) ? codexBin : 'codex';
+      const cmd = resolveCodexCliPath(homeDir, env);
       const sandbox = params.permissionMode === 'workspace-write' ? 'workspace-write' : 'read-only';
+      const useShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd);
       return spawn(
         cmd,
         [
@@ -170,13 +190,12 @@ export class TaskRunnerService {
           params.outputFile,
           params.prompt,
         ],
-        { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] }
+        { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], shell: useShell, windowsHide: true }
       );
     }
 
     // Default: Antigravity (agy) non-interactive print mode
-    const agyBin = path.join(homeDir, '.local', 'bin', 'agy');
-    const cmd = fs.existsSync(agyBin) ? agyBin : 'agy';
+    const cmd = resolveAgyCliPath(homeDir, env);
     const agyMode = params.permissionMode === 'workspace-write' ? 'accept-edits' : 'plan';
     return spawn(
       cmd,
@@ -192,7 +211,7 @@ export class TaskRunnerService {
         `${params.timeoutSec}s`,
         params.prompt,
       ],
-      { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] }
+      { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
     );
   }
 

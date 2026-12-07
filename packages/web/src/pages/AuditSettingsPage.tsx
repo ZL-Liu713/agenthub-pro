@@ -118,7 +118,7 @@ export function AuditSettingsPage({
 
             <label className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 p-3">
               <div>
-                <div className="font-semibold text-slate-100">macOS 系统桌面通知</div>
+                <div className="font-semibold text-slate-100">系统桌面通知（macOS / Windows）</div>
                 <div className="text-[11px] text-slate-500">P0/P1 超时与熔断即时弹窗</div>
               </div>
               <input

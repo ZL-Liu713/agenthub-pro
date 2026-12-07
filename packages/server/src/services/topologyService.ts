@@ -195,10 +195,10 @@ export class TopologyService {
     ];
 
     const orcaAgyCount = sessions.filter(
-      (s) => s.runtime === 'agy' && (s.workspacePath ?? '').includes('/orca/')
+      (s) => s.runtime === 'agy' && /[\\/]orca[\\/]/i.test(s.workspacePath ?? '')
     ).length;
     const orcaCodexCount = sessions.filter(
-      (s) => s.runtime === 'codex' && (s.workspacePath ?? '').includes('/orca/')
+      (s) => s.runtime === 'codex' && /[\\/]orca[\\/]/i.test(s.workspacePath ?? '')
     ).length;
     const agyDispatches = runs.filter((r) => r.runtime === 'agy').length;
     const codexDispatches = runs.filter((r) => r.runtime === 'codex').length;

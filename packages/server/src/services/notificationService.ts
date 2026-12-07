@@ -215,11 +215,32 @@ export class NotificationService {
     title: string,
     body: string
   ): Promise<{ ok: boolean; error?: string }> {
-    if (process.platform !== 'darwin') {
-      return { ok: false, error: 'Not macOS' };
+    const safeTitle = title.replace(/["\\'`]/g, ' ').slice(0, 100);
+    const safeBody = body.replace(/["\\'`\n\r]/g, ' ').slice(0, 220);
+    if (process.platform === 'win32') {
+      const xmlEscape = (s: string) =>
+        s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const toastScript = [
+        '$ErrorActionPreference = "Stop"',
+        '[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null',
+        '[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null',
+        `$xml = '<toast><visual><binding template="ToastText02"><text id="1">AgentHub_Pro · ${xmlEscape(safeTitle)}</text><text id="2">${xmlEscape(safeBody)}</text></binding></visual></toast>'`,
+        '$doc = New-Object Windows.Data.Xml.Dom.XmlDocument',
+        '$doc.LoadXml($xml)',
+        '$toast = [Windows.UI.Notifications.ToastNotification]::new($doc)',
+        "$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe')",
+        '$notifier.Show($toast)',
+      ].join('; ');
+      const res = await runExecFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', toastScript],
+        { timeoutMs: 5000 }
+      );
+      return res.ok ? { ok: true } : { ok: false, error: res.stderr || 'Windows Toast failed' };
     }
-    const safeTitle = title.replace(/["\\]/g, ' ').slice(0, 100);
-    const safeBody = body.replace(/["\\\n\r]/g, ' ').slice(0, 220);
+    if (process.platform !== 'darwin') {
+      return { ok: false, error: 'Unsupported platform for desktop notification' };
+    }
     const script = `display notification "${safeBody}" with title "AgentHub_Pro" subtitle "${safeTitle}"`;
     const res = await runExecFile('osascript', ['-e', script], { timeoutMs: 3000 });
     return res.ok ? { ok: true } : { ok: false, error: res.stderr || 'osascript failed' };
