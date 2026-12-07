@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { deflateSync } from 'node:zlib';
 import type {
   AgentSession,
   DiscoveredRemoteCandidate,
@@ -28,6 +29,17 @@ export function isValidRemoteTarget(value: string, kind: 'ssh' | 'orca'): boolea
   const trimmed = value.trim();
   if (!trimmed || trimmed.startsWith('-')) return false;
   return kind === 'ssh' ? SAFE_HOST_RE.test(trimmed) : SAFE_ENV_RE.test(trimmed);
+}
+
+export function wrapCompressedPython(script: string): string {
+  const b64 = deflateSync(Buffer.from(script, 'utf8'), { level: 6 }).toString('base64');
+  return `import base64,zlib;exec(compile(zlib.decompress(base64.b64decode('${b64}')).decode('utf-8'),'<probe>','exec'))\n`;
+}
+
+export function computeRemoteProbeBackoffSec(consecutiveFailures: number): number {
+  if (consecutiveFailures <= 1) return 30;
+  if (consecutiveFailures === 2) return 60;
+  return 120;
 }
 
 export function slugifyHostId(raw: string): string {
@@ -1403,6 +1415,9 @@ export class RemoteHostService {
   private readonly nextPollAtMs = new Map<string, number>();
   private readonly inflight = new Set<string>();
   private readonly gpuTrackers = new Map<string, GpuTracker>();
+  private readonly sshConsecutiveTimeouts = new Map<string, number>();
+  private readonly lastSshSuccessAtMs = new Map<string, number>();
+  private readonly compressedProbePy = wrapCompressedPython(REMOTE_PROBE_PY);
   private baselineSeeded = false;
   private onSessionsUpdated?: (sessions: AgentSession[]) => Promise<void> | void;
 
@@ -1620,6 +1635,7 @@ export class RemoteHostService {
     this.snapshots.delete(id);
     this.nextPollAtMs.delete(id);
     this.gpuTrackers.delete(id);
+    this.lastSshSuccessAtMs.delete(id);
     this.deps.sessionService.removeRemoteHostSessions(id);
     this.deps.notifier.emitEvent('inbox_updated', { source: 'remote_host_deleted', hostId: id });
     return true;
@@ -1697,10 +1713,11 @@ export class RemoteHostService {
     this.ensureMuxDir();
     return [
       '-T',
+      '-C',
       '-o',
       'BatchMode=yes',
       '-o',
-      'ConnectTimeout=6',
+      'ConnectTimeout=12',
       '-o',
       'ServerAliveInterval=15',
       '-o',
@@ -1717,6 +1734,35 @@ export class RemoteHostService {
     ];
   }
 
+  private async resetSshMux(sshHost: string): Promise<void> {
+    if (!isValidRemoteTarget(sshHost, 'ssh')) return;
+    try {
+      this.ensureMuxDir();
+      await runExecFile(
+        'ssh',
+        ['-O', 'exit', '-o', `ControlPath=${path.join(this.muxDir, '%C')}`, '--', sshHost],
+        { timeoutMs: 2500 }
+      );
+    } catch {
+      // ignore — stale socket may already be gone
+    }
+  }
+
+  private async recordSshOutcome(sshHost: string, ok: boolean, timedOut: boolean): Promise<void> {
+    if (ok) {
+      this.sshConsecutiveTimeouts.set(sshHost, 0);
+      return;
+    }
+    if (!timedOut) return;
+    const count = (this.sshConsecutiveTimeouts.get(sshHost) ?? 0) + 1;
+    if (count >= 2) {
+      this.sshConsecutiveTimeouts.set(sshHost, 0);
+      await this.resetSshMux(sshHost);
+    } else {
+      this.sshConsecutiveTimeouts.set(sshHost, count);
+    }
+  }
+
   private async probeViaSsh(
     sshHost: string
   ): Promise<{ ok: true; data: ProbePayload; latencyMs: number } | { ok: false; error: string }> {
@@ -1727,10 +1773,11 @@ export class RemoteHostService {
     const res = await runCommandWithStdin(
       'ssh',
       this.buildSshArgs(sshHost, ['python3', '-']),
-      REMOTE_PROBE_PY,
-      16_000
+      this.compressedProbePy,
+      28_000
     );
     const latencyMs = Date.now() - t0;
+    await this.recordSshOutcome(sshHost, res.ok, res.timedOut);
     if (!res.ok) {
       const msg = res.timedOut
         ? `SSH 探测超时 (${Math.round(latencyMs / 1000)}s)`
@@ -2029,6 +2076,16 @@ export class RemoteHostService {
 
       if (result.ok) {
         const d = result.data;
+        if (result.channel === 'ssh') {
+          this.lastSshSuccessAtMs.set(cfg.id, nowMs);
+        }
+        const lastSshMs = this.lastSshSuccessAtMs.get(cfg.id) ?? 0;
+        const preserveCachedSsh =
+          cfg.mode === 'auto' &&
+          result.channel === 'orca' &&
+          lastSshMs > 0 &&
+          nowMs - lastSshMs <= 10 * 60_000;
+
         const rawSessions = d.sessions ?? [];
         const mappedSessions: AgentSession[] = rawSessions.map((s) => ({
           id: `remote:${cfg.id}:${s.runtime}:${s.externalId}`,
@@ -2058,37 +2115,51 @@ export class RemoteHostService {
           },
         }));
 
-        const changed = this.deps.sessionService.upsertRemoteSessions(
-          cfg.id,
-          cfg.label,
-          mappedSessions
-        );
+        // Avoid wiping rich SSH GPU/session telemetry during a transient fallback to Orca
+        const changed = preserveCachedSsh
+          ? false
+          : this.deps.sessionService.upsertRemoteSessions(cfg.id, cfg.label, mappedSessions);
 
-        const hasDownRuntime = (d.runtimes ?? []).some((rt) => rt.health === 'down');
+        const effectiveRuntimes = preserveCachedSsh && snap.runtimes.length > 0 ? snap.runtimes : (d.runtimes ?? []);
+        const effectiveGpus = cfg.watchGpu
+          ? preserveCachedSsh && snap.gpus.length > 0
+            ? snap.gpus
+            : (d.gpus ?? [])
+          : [];
+        const hasDownRuntime = effectiveRuntimes.some((rt) => rt.health === 'down');
         const nextSnap: RemoteHostSnapshot = {
           config: cfg,
           status: hasDownRuntime ? 'degraded' : 'online',
           channelUsed: result.channel,
           latencyMs: result.latencyMs,
-          hostname: d.hostname ?? null,
-          os: d.os ?? null,
-          arch: d.arch ?? null,
-          uptimeSec: d.uptimeSec ?? null,
-          cpuCores: d.cpuCores ?? null,
-          load1m: d.load1m ?? null,
-          load5m: d.load5m ?? null,
-          load15m: d.load15m ?? null,
-          memTotalMb: d.memTotalMb ?? null,
-          memUsedMb: d.memUsedMb ?? null,
-          memUsagePercent: d.memUsagePercent ?? null,
-          gpus: cfg.watchGpu ? (d.gpus ?? []) : [],
-          computeProcesses: d.computeProcesses ?? [],
-          runtimes: d.runtimes ?? [],
-          sessionsTotal: mappedSessions.length,
-          runningSessions: mappedSessions.filter((s) => s.status === 'running').length,
-          waitingSessions: mappedSessions.filter((s) => s.status === 'waiting_input').length,
+          hostname: d.hostname ?? (preserveCachedSsh ? snap.hostname : null),
+          os: d.os ?? (preserveCachedSsh ? snap.os : null),
+          arch: d.arch ?? (preserveCachedSsh ? snap.arch : null),
+          uptimeSec: d.uptimeSec ?? (preserveCachedSsh ? snap.uptimeSec : null),
+          cpuCores: d.cpuCores ?? (preserveCachedSsh ? snap.cpuCores : null),
+          load1m: d.load1m ?? (preserveCachedSsh ? snap.load1m : null),
+          load5m: d.load5m ?? (preserveCachedSsh ? snap.load5m : null),
+          load15m: d.load15m ?? (preserveCachedSsh ? snap.load15m : null),
+          memTotalMb: d.memTotalMb ?? (preserveCachedSsh ? snap.memTotalMb : null),
+          memUsedMb: d.memUsedMb ?? (preserveCachedSsh ? snap.memUsedMb : null),
+          memUsagePercent: d.memUsagePercent ?? (preserveCachedSsh ? snap.memUsagePercent : null),
+          gpus: effectiveGpus,
+          computeProcesses:
+            preserveCachedSsh && snap.computeProcesses.length > 0
+              ? snap.computeProcesses
+              : (d.computeProcesses ?? []),
+          runtimes: effectiveRuntimes,
+          sessionsTotal: preserveCachedSsh ? snap.sessionsTotal : mappedSessions.length,
+          runningSessions: preserveCachedSsh
+            ? snap.runningSessions
+            : mappedSessions.filter((s) => s.status === 'running').length,
+          waitingSessions: preserveCachedSsh
+            ? snap.waitingSessions
+            : mappedSessions.filter((s) => s.status === 'waiting_input').length,
           consecutiveFailures: 0,
-          lastError: null,
+          lastError: preserveCachedSsh
+            ? 'SSH 瞬时超时，已临时回退 Orca 保活（保留最近 SSH 指标）'
+            : null,
           lastCheckedAt: checkedAt,
           lastOnlineAt: checkedAt,
         };
@@ -2101,24 +2172,30 @@ export class RemoteHostService {
             hostId: cfg.id,
           });
         }
-        if (this.onSessionsUpdated && !options.silent) {
+        if (this.onSessionsUpdated && !options.silent && !preserveCachedSsh) {
           await this.onSessionsUpdated(this.deps.sessionService.list({ limit: 240 }));
         }
-        if (cfg.alertOnGpuDrop && cfg.watchGpu && !options.silent && this.baselineSeeded) {
+        if (
+          !preserveCachedSsh &&
+          cfg.alertOnGpuDrop &&
+          cfg.watchGpu &&
+          !options.silent &&
+          this.baselineSeeded
+        ) {
           await this.checkGpuDropAlerts(cfg, nextSnap.gpus);
-        } else if (cfg.watchGpu) {
+        } else if (!preserveCachedSsh && cfg.watchGpu) {
           this.seedGpuTrackers(cfg.id, nextSnap.gpus);
         }
         return nextSnap;
       }
 
-      // Failure path with exponential backoff (60s -> 120s -> 300s)
+      // Failure path with gentler backoff (30s -> 60s -> 120s); require 3 consecutive failures before offline
       const failures = snap.consecutiveFailures + 1;
-      const backoffSec = failures === 1 ? 60 : failures === 2 ? 120 : 300;
+      const backoffSec = computeRemoteProbeBackoffSec(failures);
       const updatedSnap: RemoteHostSnapshot = {
         ...snap,
         config: cfg,
-        status: failures >= 2 ? 'offline' : 'degraded',
+        status: failures >= 3 ? 'offline' : 'degraded',
         consecutiveFailures: failures,
         lastError: result.error,
         lastCheckedAt: checkedAt,
@@ -2126,7 +2203,7 @@ export class RemoteHostService {
       this.snapshots.set(cfg.id, updatedSnap);
       this.nextPollAtMs.set(cfg.id, nowMs + backoffSec * 1000);
 
-      if (failures >= 2) {
+      if (failures >= 3) {
         this.deps.sessionService.demoteRemoteHostSessions(cfg.id);
         this.deps.notifier.emitEvent('inbox_updated', {
           source: 'remote_offline',
@@ -2245,12 +2322,14 @@ export class RemoteHostService {
     if (!sshHost || !isValidRemoteTarget(sshHost, 'ssh')) {
       return { ok: false, stdout: '', stderr: '', error: 'No valid SSH host configured' };
     }
+    const payload = pythonScript.length > 4096 ? wrapCompressedPython(pythonScript) : pythonScript;
     const res = await runCommandWithStdin(
       'ssh',
       this.buildSshArgs(sshHost, ['python3', '-']),
-      pythonScript,
+      payload,
       timeoutMs
     );
+    await this.recordSshOutcome(sshHost, res.ok, res.timedOut);
     if (!res.ok) {
       return {
         ok: false,

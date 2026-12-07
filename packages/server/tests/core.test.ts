@@ -22,7 +22,12 @@ import {
   parseCodexRolloutTail,
   findCodexLockStates,
 } from '../src/services/sessionService.js';
-import { RemoteHostService, isValidRemoteTarget } from '../src/services/remoteHostService.js';
+import {
+  RemoteHostService,
+  isValidRemoteTarget,
+  wrapCompressedPython,
+  computeRemoteProbeBackoffSec,
+} from '../src/services/remoteHostService.js';
 import { HistoryService, buildRemoteHistoryScript, computeStreaks, toShanghaiDate } from '../src/services/historyService.js';
 import { countRecentErrorLines } from '../src/utils/exec.js';
 import { EventEmitter } from 'node:events';
@@ -1194,6 +1199,14 @@ describe('RemoteHostService validation, config persistence & session isolation',
     expect(isValidRemoteTarget('alice@10.0.0.5', 'ssh')).toBe(true);
     expect(isValidRemoteTarget('-oProxyCommand=evil', 'ssh')).toBe(false);
     expect(isValidRemoteTarget('host; rm -rf /', 'ssh')).toBe(false);
+    expect(computeRemoteProbeBackoffSec(1)).toBe(30);
+    expect(computeRemoteProbeBackoffSec(2)).toBe(60);
+    expect(computeRemoteProbeBackoffSec(3)).toBe(120);
+    expect(computeRemoteProbeBackoffSec(5)).toBe(120);
+    const bigPy = 'x = "hello world"\n'.repeat(400);
+    const wrapped = wrapCompressedPython(bigPy);
+    expect(wrapped.length).toBeLessThan(bigPy.length / 4);
+    expect(wrapped.startsWith('import base64,zlib;exec(')).toBe(true);
 
     const tmpHome = makeTempHome();
     const appDb = createDatabase(':memory:');
