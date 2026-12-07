@@ -427,6 +427,7 @@ export interface ActionInboxSnapshot {
     deliveredToday: number;
     commitsToday: number;
     servicesDown: number;
+    alertsTotal: number;
     realHeals7d: number;
     todayTokens: number;
     cacheHitRate30d: number;

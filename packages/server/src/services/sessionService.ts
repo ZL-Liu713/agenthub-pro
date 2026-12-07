@@ -296,7 +296,82 @@ function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | nu
   }
 }
 
-function detectActiveAgyBackgroundTask(params: {
+const MCP_OR_HELPER_CHILD_RE =
+  /(?:^|[\s/])mcp(?:[-_ ]?server|\s+serve|\b)|-mcp\b|mcp\.m?js\b|context-mode.*server\.m?js|statusline|agy-watchdog/i;
+
+function isRealTty(tty: string): boolean {
+  return Boolean(tty) && tty !== '?' && tty !== '??' && tty !== '-';
+}
+
+export function isActiveAgyTaskChild(
+  parent: { pid: number; tty: string },
+  child: { pid: number; ppid: number; tty: string; stat: string; args: string }
+): boolean {
+  if (child.ppid !== parent.pid || child.pid === parent.pid) return false;
+  if (child.stat.startsWith('Z')) return false;
+  const parentHasTty = isRealTty(parent.tty);
+  const childHasTty = isRealTty(child.tty);
+  // run_command allocates a dedicated PTY distinct from its parent agy TTY, whereas MCP servers inherit the parent TTY
+  if (childHasTty && (!parentHasTty || child.tty !== parent.tty)) {
+    return true;
+  }
+  if (parentHasTty && child.tty === parent.tty) {
+    return false;
+  }
+  return !MCP_OR_HELPER_CHILD_RE.test(child.args);
+}
+
+export function findAgyCidsWithTaskChildren(psStdout: string, lsofStdout: string): Set<string> {
+  const result = new Set<string>();
+  if (!psStdout || !lsofStdout) return result;
+  interface ProcEntry {
+    pid: number;
+    ppid: number;
+    tty: string;
+    stat: string;
+    args: string;
+  }
+  const byPid = new Map<number, ProcEntry>();
+  const childrenByPpid = new Map<number, ProcEntry[]>();
+  for (const raw of psStdout.split('\n')) {
+    const m = raw.trim().match(/^(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/);
+    if (!m) continue;
+    const entry: ProcEntry = {
+      pid: Number(m[1]),
+      ppid: Number(m[2]),
+      tty: m[3],
+      stat: m[4],
+      args: m[5],
+    };
+    byPid.set(entry.pid, entry);
+    const list = childrenByPpid.get(entry.ppid);
+    if (list) list.push(entry);
+    else childrenByPpid.set(entry.ppid, [entry]);
+  }
+
+  const activeParentPids = new Set<number>();
+  for (const [pid, parent] of byPid) {
+    const kids = childrenByPpid.get(pid);
+    if (!kids || kids.length === 0) continue;
+    if (kids.some((child) => isActiveAgyTaskChild(parent, child))) {
+      activeParentPids.add(pid);
+    }
+  }
+  if (activeParentPids.size === 0) return result;
+
+  let currentPid = -1;
+  for (const line of lsofStdout.split('\n')) {
+    if (line.startsWith('p')) {
+      currentPid = Number(line.slice(1).trim());
+    } else if (line.startsWith('n') && activeParentPids.has(currentPid)) {
+      const lm = line.slice(1).trim().match(/\/presence\/([0-9a-f-]{8,})\.lock$/i);
+      if (lm) result.add(lm[1]);
+    }
+  }
+  return result;
+}
+
+export function detectActiveAgyBackgroundTask(params: {
   homeDir: string;
   extId: string;
   insight: AgyTranscriptInsight | null;
@@ -304,14 +379,27 @@ function detectActiveAgyBackgroundTask(params: {
   nowMs: number;
   stalledMin: number;
   liveProcCommands?: string[];
-}): { active: boolean; taskIds: string[]; latestLogMs: number } {
-  const { homeDir, extId, insight, transcriptStatMs, nowMs, stalledMin, liveProcCommands } = params;
+  hasLiveTaskChild?: boolean;
+  notFullyIdle?: boolean;
+}): { active: boolean; taskIds: string[]; latestLogMs: number; waitingChildProcess: boolean } {
+  const {
+    homeDir,
+    extId,
+    insight,
+    transcriptStatMs,
+    nowMs,
+    stalledMin,
+    liveProcCommands,
+    hasLiveTaskChild,
+    notFullyIdle,
+  } = params;
   const agyRoot = path.join(homeDir, '.gemini', 'antigravity-cli');
   const tasksDir = path.join(agyRoot, 'brain', extId, '.system_generated', 'tasks');
   const lockPath = path.join(agyRoot, 'presence', `${extId}.lock`);
   const finishedSet = new Set(insight?.finishedBgShortIds ?? []);
   const activeIds = new Set<string>();
   let latestLogMs = 0;
+  let waitingChildProcess = false;
 
   const logActiveWindowMs = Math.max(stalledMin, 15) * 60_000;
   const openTasks = insight?.openBgTasks ?? [];
@@ -357,8 +445,20 @@ function detectActiveAgyBackgroundTask(params: {
         (cmd) => cmd.includes(brainMarker) && !/mcp-server/.test(cmd)
       );
       if (hasLiveChild) {
-        for (const t of openTasks) activeIds.add(t.shortId);
+        for (const t of openTasks) {
+          if (!t.isOneShotTimer) activeIds.add(t.shortId);
+        }
       }
+    }
+  }
+
+  // 2b. Live agy process holding presence/<id>.lock has an active non-MCP child process (e.g. silent ssh/sleep poll)
+  if (activeIds.size === 0 && hasLiveTaskChild) {
+    const openCmdTasks = openTasks.filter((t) => !t.isSchedule);
+    if (openCmdTasks.length > 0) {
+      for (const t of openCmdTasks) activeIds.add(t.shortId);
+    } else if (notFullyIdle) {
+      waitingChildProcess = true;
     }
   }
 
@@ -386,9 +486,10 @@ function detectActiveAgyBackgroundTask(params: {
   }
 
   return {
-    active: activeIds.size > 0,
+    active: activeIds.size > 0 || waitingChildProcess,
     taskIds: Array.from(activeIds),
     latestLogMs,
+    waitingChildProcess,
   };
 }
 
@@ -468,6 +569,7 @@ export class SessionService {
   private lastRefreshMs = 0;
   private lastFingerprint = '';
   private cachedLiveProcCommands: string[] = [];
+  private cachedLiveTaskChildCids = new Set<string>();
 
   constructor(
     private readonly appDb: AppDatabase,
@@ -696,14 +798,33 @@ export class SessionService {
   async refreshAll(): Promise<AgentSession[]> {
     const settings = this.appDb.getSettings();
     const stalledMin = Math.max(settings.stalledSessionThresholdMin, 10);
-    const [botmuxSessions, psRes] = await Promise.all([
+    const presenceDir = path.join(this.homeDir, '.gemini', 'antigravity-cli', 'presence');
+    let lockFiles: string[] = [];
+    try {
+      if (fs.existsSync(presenceDir)) {
+        lockFiles = fs
+          .readdirSync(presenceDir)
+          .filter((f) => f.endsWith('.lock'))
+          .slice(0, 200)
+          .map((f) => path.join(presenceDir, f));
+      }
+    } catch {
+      // ignore
+    }
+    const [botmuxSessions, psRes, lsofRes] = await Promise.all([
       this.collectBotmuxSessions(),
-      runExecFile('ps', ['-eo', 'command'], { timeoutMs: 2500 }),
+      runExecFile('ps', ['-eo', 'pid,ppid,tty,stat,command'], { timeoutMs: 2500 }),
+      lockFiles.length > 0
+        ? runExecFile('lsof', ['-F', 'pn', '--', ...lockFiles], { timeoutMs: 2500 })
+        : Promise.resolve({ ok: true, stdout: '', stderr: '', code: 0 }),
     ]);
     if (psRes.ok && psRes.stdout) {
       this.cachedLiveProcCommands = psRes.stdout
         .split('\n')
         .filter((l) => l.includes('/antigravity-cli/brain/'));
+      this.cachedLiveTaskChildCids = lsofRes.stdout
+        ? findAgyCidsWithTaskChildren(psRes.stdout, lsofRes.stdout)
+        : new Set<string>();
     }
     const collected: AgentSession[] = [
       ...this.collectAgySessions(stalledMin),
@@ -787,7 +908,7 @@ export class SessionService {
             : null;
 
         const bgCheck =
-          !killed && (roughAgeHours <= 24 || (insight?.openBgTasks.length ?? 0) > 0)
+          !killed && (roughAgeHours <= 24 || (insight?.openBgTasks.length ?? 0) > 0 || notFullyIdle)
             ? detectActiveAgyBackgroundTask({
                 homeDir: this.homeDir,
                 extId,
@@ -796,8 +917,10 @@ export class SessionService {
                 nowMs,
                 stalledMin,
                 liveProcCommands: this.cachedLiveProcCommands,
+                hasLiveTaskChild: this.cachedLiveTaskChildCids.has(extId),
+                notFullyIdle,
               })
-            : { active: false, taskIds: [], latestLogMs: 0 };
+            : { active: false, taskIds: [], latestLogMs: 0, waitingChildProcess: false };
 
         const transcriptMs = insight?.mtimeIso ? Date.parse(insight.mtimeIso) : transcriptStatMs;
         const effectiveMs = Math.max(
@@ -847,10 +970,11 @@ export class SessionService {
           }
         }
 
-        const activeBgText =
-          bgCheck.active && bgCheck.taskIds.length > 0
+        const activeBgText = bgCheck.active
+          ? bgCheck.taskIds.length > 0
             ? `后台任务运行中 (${bgCheck.taskIds.slice(0, 2).join(', ')}) | ${insight?.lastReply ?? cleanSnippet(String(r.preview || ''), 200)}`
-            : null;
+            : `等待后台子进程 | ${insight?.lastReply ?? cleanSnippet(String(r.preview || ''), 200)}`
+          : null;
         const activeToolText =
           status === 'running' && insight?.activeTools.length
             ? `正在调用 ${insight.activeTools.slice(0, 3).join(', ')}`
@@ -886,6 +1010,7 @@ export class SessionService {
             lastReply: insight?.lastReply ?? null,
             activeTools: insight?.activeTools ?? [],
             activeBgTasks: bgCheck.taskIds,
+            waitingChildProcess: bgCheck.waitingChildProcess,
             askedQuestionTool: insight?.askedQuestionTool ?? false,
             transcriptPath,
           },

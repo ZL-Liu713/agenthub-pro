@@ -164,6 +164,7 @@ struct PopoverView: View {
     private var inboxContent: some View {
         VStack(spacing: 0) {
             if let snap = store.snapshot {
+                let alertCount = snap.kpis.alertsTotal ?? snap.items.filter { !$0.acked && $0.bucket == .p0Alert }.count
                 // 4 clickable honest KPI pills
                 HStack(spacing: 6) {
                     kpiPill(
@@ -186,8 +187,8 @@ struct PopoverView: View {
                     )
                     kpiPill(
                         title: "异常",
-                        value: snap.kpis.servicesDown,
-                        color: snap.kpis.servicesDown > 0 ? .red : .green,
+                        value: alertCount,
+                        color: alertCount > 0 ? .red : .green,
                         bucket: .p0Alert
                     )
                 }

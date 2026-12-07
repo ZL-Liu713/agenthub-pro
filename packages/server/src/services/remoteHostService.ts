@@ -266,16 +266,16 @@ if ok and out.strip():
 # 3. Process table
 procs = []
 my_pid = os.getpid()
-ok, pout = run_cmd(["ps", "-eo", "pid,pcpu,pmem,rss,etime,comm,args", "--no-headers"], timeout=3.0)
+ok, pout = run_cmd(["ps", "-eo", "pid,ppid,tty,stat,pcpu,pmem,rss,etime,comm,args", "--no-headers"], timeout=3.0)
 if not ok:
-    ok, pout = run_cmd(["ps", "-eo", "pid,pcpu,pmem,rss,etime,comm,args"], timeout=3.0)
+    ok, pout = run_cmd(["ps", "-eo", "pid,ppid,tty,stat,pcpu,pmem,rss,etime,comm,args"], timeout=3.0)
 if ok:
     for ln in pout.splitlines():
         s = ln.strip()
         if not s or s.startswith("PID"):
             continue
-        parts = s.split(None, 6)
-        if len(parts) < 6:
+        parts = s.split(None, 9)
+        if len(parts) < 9:
             continue
         try:
             pid = int(parts[0])
@@ -283,12 +283,15 @@ if ok:
                 continue
             procs.append({
                 "pid": pid,
-                "cpu": float(parts[1]),
-                "memPct": float(parts[2]),
-                "rssMb": round(int(parts[3]) / 1024.0, 1),
-                "etime": parts[4],
-                "comm": parts[5],
-                "args": parts[6] if len(parts) > 6 else parts[5],
+                "ppid": int(parts[1]),
+                "tty": parts[2],
+                "stat": parts[3],
+                "cpu": float(parts[4]),
+                "memPct": float(parts[5]),
+                "rssMb": round(int(parts[6]) / 1024.0, 1),
+                "etime": parts[7],
+                "comm": parts[8],
+                "args": parts[9] if len(parts) > 9 else parts[8],
             })
         except Exception:
             pass
@@ -317,6 +320,55 @@ def summarize_rt_procs(predicate):
     )
 
 brain_proc_cmds = [p["args"] for p in procs if "/antigravity-cli/brain/" in p["args"] and "mcp-server" not in p["args"]]
+
+MCP_CHILD_RE = re.compile(r"(?:^|[\s/])mcp(?:[-_ ]?server|\s+serve|\b)|-mcp\b|mcp\.m?js\b|context-mode.*server\.m?js|statusline|agy-watchdog", re.I)
+
+def _is_real_tty(t):
+    return bool(t) and t not in ("?", "??", "-")
+
+def _is_active_agy_task_child(parent, child):
+    if child["ppid"] != parent["pid"] or child["pid"] == parent["pid"]:
+        return False
+    if str(child.get("stat") or "").startswith("Z"):
+        return False
+    p_tty = _is_real_tty(parent.get("tty"))
+    c_tty = _is_real_tty(child.get("tty"))
+    if c_tty and ((not p_tty) or child.get("tty") != parent.get("tty")):
+        return True
+    if p_tty and child.get("tty") == parent.get("tty"):
+        return False
+    return not bool(MCP_CHILD_RE.search(child.get("args") or ""))
+
+children_by_ppid = {}
+for p in procs:
+    children_by_ppid.setdefault(p["ppid"], []).append(p)
+
+agy_task_child_cids = set()
+_presence_dir = os.path.join(HOME, ".gemini", "antigravity-cli", "presence")
+_presence_real = (os.path.realpath(_presence_dir) + os.sep) if os.path.isdir(_presence_dir) else (_presence_dir + os.sep)
+_presence_raw = _presence_dir + os.sep
+for p in procs:
+    comm_l = (p.get("comm") or "").lower()
+    args_s = p.get("args") or ""
+    if comm_l not in ("agy", "antigravity") and not re.search(r"(?:^|/)agy(?:\s|$)", args_s):
+        continue
+    if MCP_CHILD_RE.search(args_s):
+        continue
+    kids = children_by_ppid.get(p["pid"], [])
+    if not any(_is_active_agy_task_child(p, c) for c in kids):
+        continue
+    fd_dir = f"/proc/{p['pid']}/fd"
+    try:
+        for fn in os.listdir(fd_dir):
+            try:
+                tgt = os.readlink(os.path.join(fd_dir, fn))
+            except Exception:
+                continue
+            if tgt.endswith(".lock") and (tgt.startswith(_presence_real) or tgt.startswith(_presence_raw)):
+                agy_task_child_cids.add(os.path.basename(tgt)[:-5])
+    except Exception:
+        pass
+
 sessions = []
 cutoff_36h = NOW - 36 * 3600
 
@@ -366,7 +418,8 @@ for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], 
     row = agy_meta.get(cid, {})
     killed = int(row.get("killed") or 0) == 1
     raw_status = str(row.get("status") or "").upper()
-    explicit_run = (not killed) and ("RUNNING" in raw_status or int(row.get("not_fully_idle") or 0) == 1)
+    not_fully_idle = (not killed) and (int(row.get("not_fully_idle") or 0) == 1)
+    explicit_run = (not killed) and ("RUNNING" in raw_status or not_fully_idle)
     explicit_wait = (not killed) and ("WAIT" in raw_status)
     db_ts = parse_iso_ts(row.get("last_modified_time")) or 0
 
@@ -456,6 +509,7 @@ for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], 
     open_bg = [v for k, v in started_bg.items() if k not in finished_bg]
     bg_ids = []
     bg_latest_mt = 0
+    waiting_bg_child = False
     tdir = os.path.join(agy_brain, cid, ".system_generated", "tasks")
     lock_exists = os.path.exists(os.path.join(agy_root, "presence", f"{cid}.lock"))
     if not killed:
@@ -474,7 +528,13 @@ for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], 
         if not bg_ids and open_bg:
             marker = f"brain/{cid}/"
             if any(marker in cmd for cmd in brain_proc_cmds):
-                bg_ids = [x[0] for x in open_bg]
+                bg_ids = [x[0] for x in open_bg if not x[3]]
+        if not bg_ids and cid in agy_task_child_cids:
+            open_cmd_bg = [x[0] for x in open_bg if not x[2]]
+            if open_cmd_bg:
+                bg_ids = open_cmd_bg
+            elif not_fully_idle:
+                waiting_bg_child = True
         if not bg_ids and os.path.isdir(tdir):
             try:
                 for fn in os.listdir(tdir):
@@ -498,7 +558,7 @@ for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], 
     status = "idle"
     if killed:
         status = "idle"
-    elif bg_ids:
+    elif bg_ids or waiting_bg_child:
         status = "running"
     elif has_err and age_min <= 180:
         status = "errored"
@@ -528,8 +588,11 @@ for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], 
     preview = (
         f"后台任务运行中 ({', '.join(bg_ids[:2])}) | {last_reply or clean_text(row.get('preview'), 180)}"
         if bg_ids else (
-            f"正在调用 {', '.join(active_tools[:3])}"
-            if (status == "running" and active_tools) else (last_reply or clean_text(row.get("preview"), 260))
+            f"等待后台子进程 | {last_reply or clean_text(row.get('preview'), 180)}"
+            if waiting_bg_child else (
+                f"正在调用 {', '.join(active_tools[:3])}"
+                if (status == "running" and active_tools) else (last_reply or clean_text(row.get("preview"), 260))
+            )
         )
     )
     agy_sessions.append({
@@ -549,6 +612,7 @@ for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], 
             "lastReply": last_reply,
             "activeTools": active_tools,
             "activeBgTasks": bg_ids,
+            "waitingChildProcess": waiting_bg_child,
             "transcriptPath": tp if os.path.isfile(tp) else None,
         },
     })

@@ -31,6 +31,7 @@ struct InboxKpis: Codable {
     let deliveredToday: Int
     let commitsToday: Int
     let servicesDown: Int
+    let alertsTotal: Int?
     let realHeals7d: Int
     let todayTokens: Int
     let cacheHitRate30d: Double

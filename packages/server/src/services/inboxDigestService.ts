@@ -877,6 +877,7 @@ export class InboxDigestService {
 
     const commitsToday = Array.from(repos.values()).reduce((sum, r) => sum + r.commitsToday, 0);
     const runningNow = Array.from(runningCountByRuntime.values()).reduce((sum, c) => sum + c, 0);
+    const alertsTotal = activeItems.filter((i) => i.bucket === 'p0_alert').length;
 
     return {
       generatedAt: new Date().toISOString(),
@@ -886,6 +887,7 @@ export class InboxDigestService {
         deliveredToday: deliveredTodayCount,
         commitsToday,
         servicesDown: runtimes.filter((r) => r.health === 'down').length + remoteServicesDown,
+        alertsTotal,
         realHeals7d: this.deps.watchdog.countRealHeals(7),
         todayTokens: usage.todayTokens,
         cacheHitRate30d: usage.cacheHitRate30d,

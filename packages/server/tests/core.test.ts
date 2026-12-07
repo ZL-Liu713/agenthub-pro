@@ -13,7 +13,12 @@ import { RadarService } from '../src/services/radarService.js';
 import { UsageService } from '../src/services/usageService.js';
 import { TaskRunnerService } from '../src/services/taskRunnerService.js';
 import { InboxDigestService } from '../src/services/inboxDigestService.js';
-import { isReplyAskingForInput } from '../src/services/sessionService.js';
+import {
+  isReplyAskingForInput,
+  isActiveAgyTaskChild,
+  findAgyCidsWithTaskChildren,
+  detectActiveAgyBackgroundTask,
+} from '../src/services/sessionService.js';
 import { RemoteHostService, isValidRemoteTarget } from '../src/services/remoteHostService.js';
 import { countRecentErrorLines } from '../src/utils/exec.js';
 import { EventEmitter } from 'node:events';
@@ -976,6 +981,204 @@ describe('Plan A: log error filtering, question detection, silent watchdog basel
     const res = svc.refreshFast();
     expect(res.sessions.find((s) => s.externalId === cidFired)?.status).toBe('completed');
     expect(res.sessions.find((s) => s.externalId === cidExpired)?.status).toBe('completed');
+    appDb.close();
+  });
+
+  it('detects silent long-running background child processes without false positives on MCP servers or stale locks', () => {
+    // Dedicated PTY child (run_command) is active; same-TTY MCP server & zombie are ignored
+    expect(
+      isActiveAgyTaskChild(
+        { pid: 1000, tty: 'pts/6' },
+        { pid: 2001, ppid: 1000, tty: 'pts/6', stat: 'Sl+', args: '/usr/local/bin/memory-mcp' }
+      )
+    ).toBe(false);
+    expect(
+      isActiveAgyTaskChild(
+        { pid: 1000, tty: 'pts/6' },
+        { pid: 2002, ppid: 1000, tty: 'pts/35', stat: 'Ss+', args: 'ssh gpu-node "while kill -0 $PID; do sleep 30; done"' }
+      )
+    ).toBe(true);
+    expect(
+      isActiveAgyTaskChild(
+        { pid: 1000, tty: 'pts/6' },
+        { pid: 2003, ppid: 1000, tty: 'pts/36', stat: 'Z+', args: 'ssh <defunct>' }
+      )
+    ).toBe(false);
+    expect(
+      isActiveAgyTaskChild(
+        { pid: 1001, tty: '??' },
+        { pid: 2004, ppid: 1001, tty: '??', stat: 'S', args: 'node /plugins/fast/dist/mcp-server.mjs' }
+      )
+    ).toBe(false);
+    expect(
+      isActiveAgyTaskChild(
+        { pid: 1001, tty: '??' },
+        { pid: 2005, ppid: 1001, tty: '??', stat: 'S', args: 'python3 scripts/train.py' }
+      )
+    ).toBe(true);
+
+    const cidActive = 'aaaa1111-1111-4111-8111-111111111111';
+    const cidIdleMcp = 'bbbb2222-2222-4222-8222-222222222222';
+    const cidStaleLock = 'cccc3333-3333-4333-8333-333333333333';
+    const psOut = [
+      '  PID  PPID TTY      STAT COMMAND',
+      ' 4677  4265 ttys001  S+   agy --conversation active',
+      ' 5473  4677 ttys001  S+   node /plugins/fast/dist/mcp-server.mjs',
+      ' 9043  4677 ttys016  Ss+  ssh gpu-node-01 sleep 3600',
+      ' 6473  4265 ttys026  S+   agy --conversation idle',
+      ' 6501  6473 ttys026  S+   /usr/local/bin/memory-mcp',
+    ].join('\n');
+    const lsofOut = [
+      'p4677',
+      `n/home/demo/.gemini/antigravity-cli/presence/${cidActive}.lock`,
+      'p6473',
+      `n/home/demo/.gemini/antigravity-cli/presence/${cidIdleMcp}.lock`,
+    ].join('\n');
+    const liveCids = findAgyCidsWithTaskChildren(psOut, lsofOut);
+    expect(liveCids.has(cidActive)).toBe(true);
+    expect(liveCids.has(cidIdleMcp)).toBe(false);
+    expect(liveCids.has(cidStaleLock)).toBe(false);
+
+    // Silent 3h run_command log (32 bytes, stale mtime) stays active when hasLiveTaskChild=true
+    const tmpHome = makeTempHome();
+    const nowMs = Date.now();
+    const threeHoursAgo = nowMs - 3 * 3600_000;
+    const tasksDir = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain', cidActive, '.system_generated', 'tasks');
+    const presenceDir = path.join(tmpHome, '.gemini', 'antigravity-cli', 'presence');
+    fs.mkdirSync(tasksDir, { recursive: true });
+    fs.mkdirSync(presenceDir, { recursive: true });
+    const lp = path.join(tasksDir, 'task-1179.log');
+    fs.writeFileSync(lp, 'Launched GPU job PID=591026\n');
+    fs.utimesSync(lp, new Date(threeHoursAgo), new Date(threeHoursAgo));
+    fs.writeFileSync(path.join(presenceDir, `${cidActive}.lock`), '');
+
+    const baseInsight = {
+      mtimeIso: new Date(nowMs - 25 * 60_000).toISOString(),
+      lastReply: 'Waiting on task-1179.',
+      lastReplyRaw: 'Waiting on task-1179.',
+      activeTools: [],
+      askedQuestionTool: false,
+      endedWithFinalReply: true,
+      lastEntryType: 'PLANNER_RESPONSE',
+      hasRecentError: false,
+      model: 'gemini-4',
+      tokensUsed: 1000,
+      finishedBgShortIds: [],
+    };
+
+    const quietCmd = detectActiveAgyBackgroundTask({
+      homeDir: tmpHome,
+      extId: cidActive,
+      insight: {
+        ...baseInsight,
+        openBgTasks: [
+          {
+            fullId: `${cidActive}/task-1179`,
+            shortId: 'task-1179',
+            startedAtMs: threeHoursAgo,
+            isSchedule: false,
+            isOneShotTimer: false,
+            timerDurationMs: null,
+          },
+        ],
+      },
+      transcriptStatMs: nowMs - 25 * 60_000,
+      nowMs,
+      stalledMin: 15,
+      hasLiveTaskChild: true,
+      notFullyIdle: true,
+    });
+    expect(quietCmd.active).toBe(true);
+    expect(quietCmd.taskIds).toEqual(['task-1179']);
+
+    // Stale lock without live child process must NOT stay active (genuine stall still detected)
+    const staleLockRes = detectActiveAgyBackgroundTask({
+      homeDir: tmpHome,
+      extId: cidActive,
+      insight: {
+        ...baseInsight,
+        openBgTasks: [
+          {
+            fullId: `${cidActive}/task-1179`,
+            shortId: 'task-1179',
+            startedAtMs: threeHoursAgo,
+            isSchedule: false,
+            isOneShotTimer: false,
+            timerDurationMs: null,
+          },
+        ],
+      },
+      transcriptStatMs: nowMs - 25 * 60_000,
+      nowMs,
+      stalledMin: 15,
+      hasLiveTaskChild: false,
+      notFullyIdle: true,
+    });
+    expect(staleLockRes.active).toBe(false);
+
+    // Scrolled-out openBgTasks + notFullyIdle + live child -> waitingChildProcess=true
+    const scrolledOut = detectActiveAgyBackgroundTask({
+      homeDir: tmpHome,
+      extId: cidActive,
+      insight: { ...baseInsight, openBgTasks: [] },
+      transcriptStatMs: nowMs - 25 * 60_000,
+      nowMs,
+      stalledMin: 15,
+      hasLiveTaskChild: true,
+      notFullyIdle: true,
+    });
+    expect(scrolledOut.active).toBe(true);
+    expect(scrolledOut.waitingChildProcess).toBe(true);
+
+    // Daemon child (notFullyIdle=false, openBgTasks=[]) must NOT falsely mark idle session as running
+    const daemonOnly = detectActiveAgyBackgroundTask({
+      homeDir: tmpHome,
+      extId: cidActive,
+      insight: { ...baseInsight, openBgTasks: [] },
+      transcriptStatMs: nowMs - 25 * 60_000,
+      nowMs,
+      stalledMin: 15,
+      hasLiveTaskChild: true,
+      notFullyIdle: false,
+    });
+    expect(daemonOnly.active).toBe(false);
+  });
+
+  it('counts stalled/errored p0_alert items in kpis.alertsTotal even when servicesDown is 0', async () => {
+    const tmpHome = makeTempHome();
+    const appDb = createDatabase(':memory:');
+    const runtimes = new RuntimeRegistryService(appDb, []);
+    const sessions = new SessionService(appDb, tmpHome);
+    const tasks = new TaskService(appDb, tmpHome);
+    const notifier = new NotificationService(appDb, tmpHome);
+    const watchdog = new WatchdogService(appDb, runtimes, sessions, tasks, notifier, {
+      homeDir: tmpHome,
+      executor: async () => ({ ok: true, output: 'ok' }),
+    });
+    const usage = new UsageService(tmpHome);
+    const runner = new TaskRunnerService(appDb, tasks, notifier);
+    const inboxDigest = new InboxDigestService(
+      { db: appDb, runtimeRegistry: runtimes, sessionService: sessions, taskService: tasks, watchdog, usageService: usage, taskRunner: runner, notifier },
+      tmpHome
+    );
+
+    const stalledIso = new Date(Date.now() - 25 * 60_000).toISOString();
+    appDb.db
+      .prepare(
+        `INSERT INTO sessions (id, runtime, external_id, title, preview, workspace_path, status, model, git_branch, step_count, tokens_used, last_activity_at, last_user_input_at, linked_task_id, source_meta_json, updated_at)
+         VALUES ('agy:stalled-1', 'agy', 'stalled-1', 'Stalled Job', 'No output for 25m', ?, 'stalled', 'gemini-4', NULL, 8, 50000, ?, NULL, NULL, '{}', ?)`
+      )
+      .run(tmpHome, stalledIso, stalledIso);
+
+    const snap = await inboxDigest.getInboxSnapshot();
+    const p0Items = snap.items.filter((i) => !i.acked && i.bucket === 'p0_alert');
+    expect(p0Items).toHaveLength(1);
+    expect(snap.kpis.servicesDown).toBe(0);
+    expect(snap.kpis.alertsTotal).toBe(1);
+
+    inboxDigest.ackItem(p0Items[0].id, 'ack');
+    const afterAck = await inboxDigest.getInboxSnapshot();
+    expect(afterAck.kpis.alertsTotal).toBe(0);
     appDb.close();
   });
 });

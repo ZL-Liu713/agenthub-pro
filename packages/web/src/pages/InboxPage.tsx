@@ -262,6 +262,8 @@ export function InboxPage({
   }
 
   const { kpis } = snap;
+  const alertCount =
+    kpis.alertsTotal ?? snap.items.filter((i) => !i.acked && i.bucket === 'p0_alert').length;
   const unackedDeliverableCount = snap.items.filter(
     (i) => !i.acked && i.bucket === 'p2_delivered'
   ).length;
@@ -348,22 +350,22 @@ export function InboxPage({
           }`}
         >
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>服务异常</span>
+            <span>异常与停滞</span>
             <span
               className={`h-2 w-2 rounded-full ${
-                kpis.servicesDown > 0 ? 'bg-rose-500 animate-pulse' : 'bg-emerald-400'
+                alertCount > 0 ? 'bg-rose-500 animate-pulse' : 'bg-emerald-400'
               }`}
             />
           </div>
           <div
             className={`mt-1.5 font-mono text-2xl font-bold ${
-              kpis.servicesDown > 0 ? 'text-rose-400' : 'text-emerald-300'
+              alertCount > 0 ? 'text-rose-400' : 'text-emerald-300'
             }`}
           >
-            {kpis.servicesDown}
+            {alertCount}
           </div>
           <div className="mt-1 text-[11px] text-slate-400">
-            7天真实自愈 {kpis.realHeals7d} 次（不含 L0 探活）
+            服务离线 {kpis.servicesDown} | 7天真实自愈 {kpis.realHeals7d} 次
           </div>
         </button>
       </div>
