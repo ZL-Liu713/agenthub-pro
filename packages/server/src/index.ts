@@ -10,10 +10,17 @@ async function main() {
   await ctx.app.listen({ host: HOST, port: PORT });
   console.log(`[AgentHub_Pro] listening on http://${HOST}:${PORT}`);
 
+  ctx.remoteHosts.setOnSessionsUpdated(async (allSessions) => {
+    await ctx.watchdog.evaluateSessionTransitions(allSessions);
+  });
+
   const warmUp = async () => {
     try {
       await ctx.runtimeRegistry.refreshAll();
-      const sessions = await ctx.sessionService.refreshAll();
+      await ctx.sessionService.refreshAll();
+      // Silent remote probe first if configured (runs asynchronously without blocking startup)
+      await ctx.remoteHosts.probeDueHosts({ force: true, silent: true });
+      const sessions = ctx.sessionService.list({ limit: 240 });
       // Seed watchdog session transition baseline silently so restarts NEVER spam alerts
       await ctx.watchdog.evaluateSessionTransitions(sessions);
       ctx.skillService.scanAll();
@@ -26,6 +33,20 @@ async function main() {
     }
   };
   void warmUp();
+
+  // Independent remote-host poll loop (checks every 10s; each host honors its own pollIntervalSec & backoff)
+  let remoteBusy = false;
+  const remoteHostTimer = setInterval(async () => {
+    if (remoteBusy) return;
+    remoteBusy = true;
+    try {
+      await ctx.remoteHosts.probeDueHosts();
+    } catch (err) {
+      console.error('[AgentHub_Pro] remote host poll error:', err);
+    } finally {
+      remoteBusy = false;
+    }
+  }, 10_000);
 
   // Optional outbound bidirectional sync loop to remote cloud console (zero inbound ports exposed)
   const cloudSyncTimer = setInterval(async () => {
@@ -121,6 +142,7 @@ async function main() {
   const shutdown = async () => {
     stopped = true;
     clearInterval(fastSessionTimer);
+    clearInterval(remoteHostTimer);
     if (watchdogTimeout) clearTimeout(watchdogTimeout);
     clearInterval(taskSyncTimer);
     clearInterval(radarTimer);

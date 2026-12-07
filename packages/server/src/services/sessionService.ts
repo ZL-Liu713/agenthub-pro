@@ -27,8 +27,14 @@ function normalizeWorkspaceUri(raw: string | null | undefined): string | null {
 }
 
 function stripRoutingWrapper(raw: string): string {
+  // Decode HTML-escaped angle brackets first (e.g. &lt;botmux_routing&gt;)
+  let text = raw
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
   // Remove Botmux XML routing prompt blocks if present
-  let text = raw.replace(/<botmux_routing>[\s\S]*?<\/botmux_routing>/gi, '').trim();
+  text = text.replace(/<botmux_routing>[\s\S]*?<\/botmux_routing>/gi, '').trim();
+  text = text.replace(/^基础通信见\s*[。.,:：]?\s*/i, '').trim();
   if (/^<botmux_routing>/i.test(text)) {
     const afterTag = text.split(/\n{2,}/).slice(1).join(' ').trim();
     text = afterTag || '飞书 Botmux 托管会话';
@@ -66,6 +72,13 @@ export function isReplyAskingForInput(rawReply: string): boolean {
   );
 }
 
+interface OpenBgTaskInfo {
+  fullId: string;
+  shortId: string;
+  startedAtMs: number | null;
+  isSchedule: boolean;
+}
+
 interface AgyTranscriptInsight {
   mtimeIso: string | null;
   lastReply: string | null;
@@ -77,12 +90,21 @@ interface AgyTranscriptInsight {
   hasRecentError: boolean;
   model: string | null;
   tokensUsed: number;
+  openBgTasks: OpenBgTaskInfo[];
+  finishedBgShortIds: string[];
 }
 
 const transcriptInsightCache = new Map<
   string,
   { mtimeMs: number; size: number; insight: AgyTranscriptInsight }
 >();
+
+function parseCreatedAtMs(txt: string): number | null {
+  const m = txt.match(/Created At:\s*([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.+-Z]+)/);
+  if (!m) return null;
+  const ms = Date.parse(m[1]);
+  return Number.isNaN(ms) ? null : ms;
+}
 
 function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | null {
   if (!fs.existsSync(transcriptPath)) return null;
@@ -94,7 +116,7 @@ function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | nu
     }
 
     const mtimeIso = stat.mtime.toISOString();
-    const lines = readLogTail(transcriptPath, 60, 131_072);
+    const lines = readLogTail(transcriptPath, 100, 262_144);
     let lastReply: string | null = null;
     let lastReplyRaw: string | null = null;
     let activeTools: string[] = [];
@@ -104,6 +126,11 @@ function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | nu
     let hasRecentError = false;
     let model: string | null = null;
     let tokensUsed = 0;
+    const startedBg = new Map<string, OpenBgTaskInfo>();
+    const finishedBg = new Set<string>();
+    const finishedBgShort = new Set<string>();
+    let prevPlannerHadSchedule = false;
+    let prevPlannerHadDaemon = false;
 
     for (const line of lines) {
       if (!line.startsWith('{')) continue;
@@ -118,10 +145,48 @@ function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | nu
           input_tokens?: number;
           output_tokens?: number;
           cache_read_tokens?: number;
-          tool_calls?: Array<{ name?: string; function?: { name?: string } }>;
+          tool_calls?: Array<{
+            name?: string;
+            args?: Record<string, unknown>;
+            arguments?: unknown;
+            function?: { name?: string; arguments?: unknown };
+          }>;
         };
+        const rawTxt = String(obj.content ?? obj.text ?? '');
         if (obj.model) model = obj.model;
         if (obj.type) lastEntryType = obj.type;
+
+        // Track background task completions/cancellations across SYSTEM_MESSAGE / GENERIC entries
+        if (obj.type === 'SYSTEM_MESSAGE' || obj.type === 'GENERIC') {
+          for (const mEnd of rawTxt.matchAll(
+            /Task id "([0-9a-f-]{8,}\/task-\d+)" finished|(?:Killed|Cancelled|Canceled|Stopped|Terminated)\s+task[: ]+"?([0-9a-f-]{8,}\/task-\d+)|task[: ]+"?([0-9a-f-]{8,}\/task-\d+)"?\s+(?:was |has been )?(?:killed|cancelled|canceled|stopped|terminated|finished|exited)/gi
+          )) {
+            const tid = mEnd[1] || mEnd[2] || mEnd[3];
+            if (tid) {
+              finishedBg.add(tid);
+              finishedBgShort.add(tid.split('/').pop() ?? tid);
+            }
+          }
+          // Track active background task starts (only genuine RUNNING tool responses, excluding explicit daemons)
+          if (obj.type === 'GENERIC' && obj.status === 'RUNNING') {
+            const mStart = rawTxt.match(
+              /Tool is running as a background task with task id:\s*([0-9a-f-]{8,}\/task-\d+)/i
+            );
+            if (mStart && !prevPlannerHadDaemon) {
+              const fullId = mStart[1];
+              const shortId = fullId.split('/').pop() ?? fullId;
+              startedBg.set(fullId, {
+                fullId,
+                shortId,
+                startedAtMs: parseCreatedAtMs(rawTxt),
+                isSchedule: prevPlannerHadSchedule || /\b(cron|timer|schedule)\b/i.test(rawTxt),
+              });
+            }
+          }
+          prevPlannerHadSchedule = false;
+          prevPlannerHadDaemon = false;
+        }
+
         if (obj.type === 'USER_INPUT' || obj.source === 'USER' || obj.type === 'GENERIC') {
           endedWithFinalReply = false;
         }
@@ -134,6 +199,13 @@ function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | nu
           const toolNames = calls
             .map((c) => c.name || c.function?.name || '')
             .filter(Boolean);
+          prevPlannerHadSchedule = toolNames.includes('schedule');
+          prevPlannerHadDaemon = calls.some((c) => {
+            const rawArgs = c.args ?? c.arguments ?? c.function?.arguments;
+            if (!rawArgs) return false;
+            const s = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs);
+            return /"IsDaemon"\s*:\s*true/i.test(s);
+          });
           if (toolNames.length > 0) {
             activeTools = toolNames;
             askedQuestionTool = toolNames.includes('ask_question');
@@ -142,7 +214,7 @@ function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | nu
             activeTools = [];
             askedQuestionTool = false;
           }
-          const rawContent = String(obj.content ?? obj.text ?? '').trim();
+          const rawContent = rawTxt.trim();
           const isInternalSentinel =
             rawContent === 'BOTMUX_NOTHING_TO_SEND' || rawContent === 'NO_REPLY';
           if (rawContent && !isInternalSentinel) {
@@ -163,6 +235,8 @@ function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | nu
       }
     }
 
+    const openBgTasks = Array.from(startedBg.values()).filter((t) => !finishedBg.has(t.fullId));
+
     const insight: AgyTranscriptInsight = {
       mtimeIso,
       lastReply,
@@ -174,6 +248,8 @@ function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | nu
       hasRecentError,
       model,
       tokensUsed,
+      openBgTasks,
+      finishedBgShortIds: Array.from(finishedBgShort),
     };
     if (transcriptInsightCache.size > 240) {
       transcriptInsightCache.clear();
@@ -187,6 +263,95 @@ function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | nu
   } catch {
     return null;
   }
+}
+
+function detectActiveAgyBackgroundTask(params: {
+  homeDir: string;
+  extId: string;
+  insight: AgyTranscriptInsight | null;
+  transcriptStatMs: number;
+  nowMs: number;
+  stalledMin: number;
+  liveProcCommands?: string[];
+}): { active: boolean; taskIds: string[]; latestLogMs: number } {
+  const { homeDir, extId, insight, transcriptStatMs, nowMs, stalledMin, liveProcCommands } = params;
+  const agyRoot = path.join(homeDir, '.gemini', 'antigravity-cli');
+  const tasksDir = path.join(agyRoot, 'brain', extId, '.system_generated', 'tasks');
+  const lockPath = path.join(agyRoot, 'presence', `${extId}.lock`);
+  const finishedSet = new Set(insight?.finishedBgShortIds ?? []);
+  const activeIds = new Set<string>();
+  let latestLogMs = 0;
+
+  const logActiveWindowMs = Math.max(stalledMin, 15) * 60_000;
+  const openTasks = insight?.openBgTasks ?? [];
+
+  // 1. Check log mtime or fresh start for explicitly tracked open background tasks
+  if (openTasks.length > 0) {
+    const hasPresenceLock = fs.existsSync(lockPath);
+    for (const t of openTasks) {
+      const logPath = path.join(tasksDir, `${t.shortId}.log`);
+      let logMtimeMs = 0;
+      try {
+        if (fs.existsSync(logPath)) {
+          logMtimeMs = fs.statSync(logPath).mtimeMs;
+        }
+      } catch {
+        // ignore
+      }
+      if (logMtimeMs > 0 && nowMs - logMtimeMs <= logActiveWindowMs) {
+        activeIds.add(t.shortId);
+        if (logMtimeMs > latestLogMs) latestLogMs = logMtimeMs;
+        continue;
+      }
+      // Freshly launched background task or schedule timer while session lock is held
+      const refStartMs = t.startedAtMs ?? transcriptStatMs;
+      const startWindowMs = t.isSchedule ? 65 * 60_000 : 20 * 60_000;
+      if (hasPresenceLock && refStartMs > 0 && nowMs - refStartMs <= startWindowMs) {
+        activeIds.add(t.shortId);
+        if (logMtimeMs > latestLogMs) latestLogMs = logMtimeMs;
+      }
+    }
+
+    // 2. Fallback to live process inspection when available (handles quiet >15m commands)
+    if (activeIds.size === 0 && liveProcCommands && liveProcCommands.length > 0) {
+      const brainMarker = `brain/${extId}/`;
+      const hasLiveChild = liveProcCommands.some(
+        (cmd) => cmd.includes(brainMarker) && !/mcp-server/.test(cmd)
+      );
+      if (hasLiveChild) {
+        for (const t of openTasks) activeIds.add(t.shortId);
+      }
+    }
+  }
+
+  // 3. Even if the start event scrolled past the transcript tail, actively written task-*.log (<= 3m) means running
+  if (activeIds.size === 0 && fs.existsSync(tasksDir)) {
+    try {
+      const entries = fs.readdirSync(tasksDir);
+      for (const name of entries) {
+        if (!/^task-\d+\.log$/.test(name)) continue;
+        const shortId = name.slice(0, -4);
+        if (finishedSet.has(shortId)) continue;
+        try {
+          const st = fs.statSync(path.join(tasksDir, name));
+          if (st.size > 0 && nowMs - st.mtimeMs <= 3 * 60_000) {
+            activeIds.add(shortId);
+            if (st.mtimeMs > latestLogMs) latestLogMs = st.mtimeMs;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return {
+    active: activeIds.size > 0,
+    taskIds: Array.from(activeIds),
+    latestLogMs,
+  };
 }
 
 interface BotmuxUsageMeta {
@@ -264,6 +429,7 @@ function readRecentBotmuxUsage(homeDir: string): Map<string, BotmuxUsageMeta> {
 export class SessionService {
   private lastRefreshMs = 0;
   private lastFingerprint = '';
+  private cachedLiveProcCommands: string[] = [];
 
   constructor(
     private readonly appDb: AppDatabase,
@@ -272,6 +438,103 @@ export class SessionService {
 
   getLastRefreshMs(): number {
     return this.lastRefreshMs;
+  }
+
+  /**
+   * Persist sessions collected from a remote host without touching local sessions.
+   */
+  upsertRemoteSessions(hostId: string, hostLabel: string, sessions: AgentSession[]): boolean {
+    const linkedRows = this.appDb.db
+      .prepare('SELECT id, linked_session_id FROM tasks WHERE linked_session_id IS NOT NULL')
+      .all() as Array<{ id: string; linked_session_id: string }>;
+    const taskBySession = new Map(linkedRows.map((r) => [r.linked_session_id, r.id]));
+
+    const now = new Date().toISOString();
+    const stmt = this.appDb.db.prepare(`
+      INSERT INTO sessions (
+        id, runtime, external_id, title, preview, workspace_path, status, model,
+        git_branch, step_count, tokens_used, last_activity_at, last_user_input_at,
+        linked_task_id, source_meta_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        title = excluded.title,
+        preview = excluded.preview,
+        workspace_path = excluded.workspace_path,
+        status = excluded.status,
+        model = excluded.model,
+        git_branch = excluded.git_branch,
+        step_count = excluded.step_count,
+        tokens_used = excluded.tokens_used,
+        last_activity_at = excluded.last_activity_at,
+        last_user_input_at = excluded.last_user_input_at,
+        linked_task_id = COALESCE(excluded.linked_task_id, sessions.linked_task_id),
+        source_meta_json = excluded.source_meta_json,
+        updated_at = excluded.updated_at
+    `);
+
+    const prefix = `remote:${hostId}:`;
+    const collectedIds = new Set<string>();
+    for (const s of sessions) {
+      const id = s.id.startsWith(prefix) ? s.id : `${prefix}${s.runtime}:${s.externalId}`;
+      collectedIds.add(id);
+      const linkedTaskId = taskBySession.get(id) ?? s.linkedTaskId ?? null;
+      const meta: Record<string, unknown> = {
+        ...s.sourceMeta,
+        hostId,
+        hostLabel,
+        isRemote: true,
+      };
+      stmt.run(
+        id,
+        s.runtime,
+        s.externalId,
+        s.title,
+        s.preview,
+        s.workspacePath,
+        s.status,
+        s.model,
+        s.gitBranch,
+        s.stepCount,
+        s.tokensUsed,
+        s.lastActivityAt,
+        s.lastUserInputAt,
+        linkedTaskId,
+        JSON.stringify(meta),
+        now
+      );
+    }
+
+    const activeForHost = this.appDb.db
+      .prepare(
+        "SELECT id FROM sessions WHERE id LIKE ? AND status IN ('running', 'stalled', 'waiting_input')"
+      )
+      .all(`${prefix}%`) as Array<{ id: string }>;
+    const demoteStmt = this.appDb.db.prepare(
+      "UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?"
+    );
+    for (const row of activeForHost) {
+      if (!collectedIds.has(row.id)) {
+        demoteStmt.run(now, row.id);
+      }
+    }
+
+    const fp = this.computeFingerprint(this.list({ limit: 240 }));
+    const changed = fp !== this.lastFingerprint;
+    this.lastFingerprint = fp;
+    return changed;
+  }
+
+  demoteRemoteHostSessions(hostId: string): void {
+    const now = new Date().toISOString();
+    this.appDb.db
+      .prepare(
+        "UPDATE sessions SET status = 'idle', updated_at = ? WHERE id LIKE ? AND status IN ('running', 'stalled')"
+      )
+      .run(now, `remote:${hostId}:%`);
+  }
+
+  removeRemoteHostSessions(hostId: string): void {
+    this.appDb.db.prepare('DELETE FROM sessions WHERE id LIKE ?').run(`remote:${hostId}:%`);
   }
 
   private computeFingerprint(sessions: AgentSession[]): string {
@@ -336,9 +599,12 @@ export class SessionService {
       );
     }
 
-    // Demote stale DB rows no longer freshly collected so ghost "running" counts never linger
+    // Demote stale LOCAL DB rows no longer freshly collected so ghost "running" counts never linger
+    // (remote:* rows are owned by RemoteHostService and must NEVER be demoted by local scans)
     const activeInDb = this.appDb.db
-      .prepare("SELECT id, runtime FROM sessions WHERE status IN ('running', 'stalled', 'waiting_input')")
+      .prepare(
+        "SELECT id, runtime FROM sessions WHERE id NOT LIKE 'remote:%' AND status IN ('running', 'stalled', 'waiting_input')"
+      )
       .all() as Array<{ id: string; runtime: RuntimeKind }>;
     const demoteStmt = this.appDb.db.prepare(
       "UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?"
@@ -351,18 +617,18 @@ export class SessionService {
       }
     }
 
-    // If running fast scan without botmux CLI, expire stale botmux 'running' rows (>1 min quiet)
+    // If running fast scan without botmux CLI, expire stale local botmux 'running' rows (>1 min quiet)
     if (scope && !scope.has('botmux')) {
       const cutoffIso = new Date(Date.now() - 60_000).toISOString();
       this.appDb.db
         .prepare(
-          "UPDATE sessions SET status = 'completed', updated_at = ? WHERE runtime = 'botmux' AND status = 'running' AND last_activity_at < ?"
+          "UPDATE sessions SET status = 'completed', updated_at = ? WHERE id NOT LIKE 'remote:%' AND runtime = 'botmux' AND status = 'running' AND last_activity_at < ?"
         )
         .run(now, cutoffIso);
     }
 
     this.lastRefreshMs = Date.now();
-    const fp = this.computeFingerprint(this.list({ limit: 160 }));
+    const fp = this.computeFingerprint(this.list({ limit: 240 }));
     const changed = fp !== this.lastFingerprint;
     this.lastFingerprint = fp;
     return changed;
@@ -392,7 +658,15 @@ export class SessionService {
   async refreshAll(): Promise<AgentSession[]> {
     const settings = this.appDb.getSettings();
     const stalledMin = Math.max(settings.stalledSessionThresholdMin, 10);
-    const botmuxSessions = await this.collectBotmuxSessions();
+    const [botmuxSessions, psRes] = await Promise.all([
+      this.collectBotmuxSessions(),
+      runExecFile('ps', ['-eo', 'command'], { timeoutMs: 2500 }),
+    ]);
+    if (psRes.ok && psRes.stdout) {
+      this.cachedLiveProcCommands = psRes.stdout
+        .split('\n')
+        .filter((l) => l.includes('/antigravity-cli/brain/'));
+    }
     const collected: AgentSession[] = [
       ...this.collectAgySessions(stalledMin),
       ...this.collectCodexSessions(),
@@ -417,9 +691,21 @@ export class SessionService {
                   not_fully_idle, killed, last_user_input_time
            FROM conversation_summaries
            ORDER BY last_modified_time DESC
-           LIMIT 120`
+           LIMIT 240`
         )
         .all() as Array<Record<string, unknown>>;
+
+      const parentByChild = new Map<string, string>();
+      try {
+        const pRows = ro
+          .prepare('SELECT conversation_id, parent_id FROM conversation_parents')
+          .all() as Array<{ conversation_id: string; parent_id: string }>;
+        for (const pr of pRows) {
+          parentByChild.set(String(pr.conversation_id), String(pr.parent_id));
+        }
+      } catch {
+        // table may not exist on older AGY versions
+      }
 
       for (const r of rows) {
         const extId = String(r.conversation_id);
@@ -462,12 +748,29 @@ export class SessionService {
             ? inspectAgyTranscript(transcriptPath)
             : null;
 
+        const bgCheck =
+          !killed && (roughAgeHours <= 24 || (insight?.openBgTasks.length ?? 0) > 0)
+            ? detectActiveAgyBackgroundTask({
+                homeDir: this.homeDir,
+                extId,
+                insight,
+                transcriptStatMs,
+                nowMs,
+                stalledMin,
+                liveProcCommands: this.cachedLiveProcCommands,
+              })
+            : { active: false, taskIds: [], latestLogMs: 0 };
+
         const transcriptMs = insight?.mtimeIso ? Date.parse(insight.mtimeIso) : transcriptStatMs;
-        const effectiveMs = Math.max(safeDbLastMs, Number.isNaN(transcriptMs) ? 0 : transcriptMs);
+        const effectiveMs = Math.max(
+          safeDbLastMs,
+          Number.isNaN(transcriptMs) ? 0 : transcriptMs,
+          bgCheck.latestLogMs
+        );
         const lastActivityAt = new Date(effectiveMs).toISOString();
         const ageMin = (nowMs - effectiveMs) / 60_000;
-        // Zero tail drag: if transcript already ends with a final assistant text reply (no tool_calls),
-        // flip immediately to completed/waiting_input instead of holding 'running' for 45s.
+        // Zero tail drag: if transcript already ends with a final assistant text reply (no tool_calls)
+        // AND no background task is actively running, flip immediately to completed/waiting_input.
         const transcriptAgeMs = transcriptStatMs > 0 ? nowMs - transcriptStatMs : Infinity;
         const transcriptMidTurn =
           Boolean(insight) &&
@@ -481,6 +784,8 @@ export class SessionService {
         let status: SessionStatus = 'idle';
         if (killed) {
           status = 'idle';
+        } else if (bgCheck.active) {
+          status = 'running';
         } else if (insight?.hasRecentError && ageMin <= 180) {
           status = 'errored';
         } else if (isExplicitWaiting || (insight?.askedQuestionTool && ageMin <= 720)) {
@@ -504,11 +809,16 @@ export class SessionService {
           }
         }
 
+        const activeBgText =
+          bgCheck.active && bgCheck.taskIds.length > 0
+            ? `后台任务运行中 (${bgCheck.taskIds.slice(0, 2).join(', ')}) | ${insight?.lastReply ?? cleanSnippet(String(r.preview || ''), 200)}`
+            : null;
         const activeToolText =
           status === 'running' && insight?.activeTools.length
             ? `正在调用 ${insight.activeTools.slice(0, 3).join(', ')}`
             : null;
         const preview =
+          activeBgText ??
           activeToolText ??
           insight?.lastReply ??
           cleanSnippet(String(r.preview || ''), 280);
@@ -528,6 +838,8 @@ export class SessionService {
           lastActivityAt,
           lastUserInputAt,
           linkedTaskId: null,
+          hostId: 'local',
+          hostLabel: 'Mac 本机',
           sourceMeta: {
             source: r.source ?? 'cli',
             rawStatus,
@@ -535,10 +847,28 @@ export class SessionService {
             killed,
             lastReply: insight?.lastReply ?? null,
             activeTools: insight?.activeTools ?? [],
+            activeBgTasks: bgCheck.taskIds,
             askedQuestionTool: insight?.askedQuestionTool ?? false,
             transcriptPath,
           },
         });
+      }
+
+      // If any child subagent is actively running, keep its parent session marked running
+      const runningParents = new Set<string>();
+      for (const s of results) {
+        if (s.status === 'running') {
+          const parentId = parentByChild.get(s.externalId);
+          if (parentId) runningParents.add(parentId);
+        }
+      }
+      if (runningParents.size > 0) {
+        for (const s of results) {
+          if (runningParents.has(s.externalId) && s.status !== 'running') {
+            s.status = 'running';
+            s.preview = `子代理执行中 | ${s.preview}`;
+          }
+        }
       }
     } catch {
       // ignore read errors
@@ -749,23 +1079,33 @@ export class SessionService {
       .prepare(`SELECT * FROM sessions ${where} ORDER BY last_activity_at DESC LIMIT ?`)
       .all(...params) as Array<Record<string, unknown>>;
 
-    return rows.map((row) => ({
-      id: String(row.id),
-      runtime: row.runtime as RuntimeKind,
-      externalId: String(row.external_id),
-      title: String(row.title),
-      preview: String(row.preview ?? ''),
-      workspacePath: (row.workspace_path as string | null) ?? null,
-      status: row.status as SessionStatus,
-      model: (row.model as string | null) ?? null,
-      gitBranch: (row.git_branch as string | null) ?? null,
-      stepCount: Number(row.step_count ?? 0),
-      tokensUsed: Number(row.tokens_used ?? 0),
-      lastActivityAt: String(row.last_activity_at),
-      lastUserInputAt: (row.last_user_input_at as string | null) ?? null,
-      linkedTaskId: (row.linked_task_id as string | null) ?? null,
-      sourceMeta: JSON.parse(String(row.source_meta_json || '{}')) as Record<string, unknown>,
-    }));
+    return rows.map((row) => {
+      const sourceMeta = JSON.parse(String(row.source_meta_json || '{}')) as Record<string, unknown>;
+      const hostId = typeof sourceMeta.hostId === 'string' && sourceMeta.hostId ? sourceMeta.hostId : 'local';
+      const hostLabel =
+        typeof sourceMeta.hostLabel === 'string' && sourceMeta.hostLabel
+          ? sourceMeta.hostLabel
+          : 'Mac 本机';
+      return {
+        id: String(row.id),
+        runtime: row.runtime as RuntimeKind,
+        externalId: String(row.external_id),
+        title: String(row.title),
+        preview: String(row.preview ?? ''),
+        workspacePath: (row.workspace_path as string | null) ?? null,
+        status: row.status as SessionStatus,
+        model: (row.model as string | null) ?? null,
+        gitBranch: (row.git_branch as string | null) ?? null,
+        stepCount: Number(row.step_count ?? 0),
+        tokensUsed: Number(row.tokens_used ?? 0),
+        lastActivityAt: String(row.last_activity_at),
+        lastUserInputAt: (row.last_user_input_at as string | null) ?? null,
+        linkedTaskId: (row.linked_task_id as string | null) ?? null,
+        hostId,
+        hostLabel,
+        sourceMeta,
+      };
+    });
   }
 
   getDetail(sessionId: string): { session: AgentSession; recentTranscript: string[] } | null {
@@ -774,6 +1114,7 @@ export class SessionService {
       .get(sessionId) as Record<string, unknown> | undefined;
     if (!row) return null;
 
+    const sourceMeta = JSON.parse(String(row.source_meta_json || '{}')) as Record<string, unknown>;
     const session: AgentSession = {
       id: String(row.id),
       runtime: row.runtime as RuntimeKind,
@@ -789,12 +1130,21 @@ export class SessionService {
       lastActivityAt: String(row.last_activity_at),
       lastUserInputAt: (row.last_user_input_at as string | null) ?? null,
       linkedTaskId: (row.linked_task_id as string | null) ?? null,
-      sourceMeta: JSON.parse(String(row.source_meta_json || '{}')) as Record<string, unknown>,
+      hostId: typeof sourceMeta.hostId === 'string' && sourceMeta.hostId ? sourceMeta.hostId : 'local',
+      hostLabel:
+        typeof sourceMeta.hostLabel === 'string' && sourceMeta.hostLabel
+          ? sourceMeta.hostLabel
+          : 'Mac 本机',
+      sourceMeta,
     };
 
     const recentTranscript: string[] = [];
     const transcriptPath = session.sourceMeta.transcriptPath;
-    if (typeof transcriptPath === 'string' && fs.existsSync(transcriptPath)) {
+    if (
+      session.hostId === 'local' &&
+      typeof transcriptPath === 'string' &&
+      fs.existsSync(transcriptPath)
+    ) {
       const lines = readLogTail(transcriptPath, 50, 131_072);
       for (const line of lines) {
         if (!line.startsWith('{')) continue;

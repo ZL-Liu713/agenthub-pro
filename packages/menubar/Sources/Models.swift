@@ -48,6 +48,7 @@ struct InboxRuntimePill: Codable, Identifiable {
         switch id {
         case "agy": return "AGY"
         case "codex": return "Codex"
+        case "claude": return "Claude"
         case "orca": return "Orca"
         case "botmux": return "Botmux"
         case "cc-connect": return "cc"
@@ -62,6 +63,8 @@ struct InboxActionItem: Codable, Identifiable {
     let kind: String
     let priority: String
     let runtime: String
+    let hostId: String?
+    let hostLabel: String?
     let title: String
     let summary: String
     let workspacePath: String?
@@ -80,10 +83,16 @@ struct InboxActionItem: Codable, Identifiable {
     let openApp: String?
     let acked: Bool
 
+    var isRemote: Bool {
+        guard let h = hostId else { return false }
+        return !h.isEmpty && h != "local"
+    }
+
     var runtimeLabel: String {
         switch runtime {
         case "agy": return "AGY"
         case "codex": return "Codex"
+        case "claude": return "Claude"
         case "orca": return "Orca"
         case "botmux": return "Botmux"
         case "cc-connect": return "cc"
@@ -93,10 +102,26 @@ struct InboxActionItem: Codable, Identifiable {
     }
 }
 
+struct InboxHostPill: Codable, Identifiable {
+    let id: String
+    let label: String
+    let isLocal: Bool
+    let status: String
+    let channelUsed: String?
+    let runningSessions: Int
+    let waitingSessions: Int
+    let gpuSummary: String?
+    let maxGpuUtil: Int?
+    let memUsagePercent: Double?
+    let load1m: Double?
+    let lastCheckedAt: String?
+}
+
 struct ActionInboxSnapshot: Codable {
     let generatedAt: String
     let kpis: InboxKpis
     let runtimes: [InboxRuntimePill]
+    let hosts: [InboxHostPill]?
     let items: [InboxActionItem]
     let ackedCount: Int
     let lastWatchdogRunAt: String?

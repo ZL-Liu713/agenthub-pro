@@ -626,12 +626,21 @@ export class WatchdogService {
 
       const prev = this.sessionBaseline.get(s.id);
       const wasRunning = prev?.status === 'running';
-      const resumeHint =
+      const isRemote = Boolean(s.hostId && s.hostId !== 'local');
+      const hostTag = isRemote ? `[${s.hostLabel ?? s.hostId}] ` : '';
+      const sshHost = typeof s.sourceMeta.sshHost === 'string' ? s.sourceMeta.sshHost.trim() : '';
+      const rawResume =
         s.runtime === 'agy'
           ? `agy --resume ${s.externalId}`
           : s.runtime === 'codex'
             ? `codex resume ${s.externalId}`
-            : null;
+            : s.runtime === 'claude'
+              ? `claude --resume ${s.externalId}`
+              : null;
+      const resumeHint =
+        isRemote && sshHost && rawResume
+          ? `ssh -t ${sshHost} ${JSON.stringify(rawResume)}`
+          : rawResume;
       const wsLabel = s.workspacePath ? path.basename(s.workspacePath) : '默认目录';
 
       if (!settings.killSwitch && wasRunning && s.status === 'completed' && settings.notifyOnSessionComplete) {
@@ -645,9 +654,10 @@ export class WatchdogService {
             dedupKey: `session_done:${s.id}:${s.lastActivityAt}`,
             priority: 'P2',
             cardTemplate: 'green',
-            title: `任务已完成：${s.title.slice(0, 48)}`,
+            title: `${hostTag}任务已完成：${s.title.slice(0, 44)}`,
             body: `${summaryText ? `**结论摘要**：${summaryText.slice(0, 260)}\n` : ''}${resumeHint ? `**续聊命令**：\`${resumeHint}\`` : ''}`,
             cardFields: [
+              ...(isRemote ? [{ label: '设备', value: s.hostLabel ?? s.hostId ?? 'remote' }] : []),
               { label: 'Agent', value: s.runtime.toUpperCase() },
               { label: '工作区', value: wsLabel },
               ...(s.tokensUsed > 0
@@ -671,9 +681,10 @@ export class WatchdogService {
           dedupKey: `session_wait:${s.id}:${s.lastActivityAt}`,
           priority: 'P1',
           cardTemplate: 'orange',
-          title: `${isStalled ? '会话停滞' : '等你拍板'}：${s.title.slice(0, 48)}`,
+          title: `${hostTag}${isStalled ? '会话停滞' : '等你拍板'}：${s.title.slice(0, 44)}`,
           body: `**最新内容**：${snippet}\n${resumeHint ? `**快速接管**：\`${resumeHint}\`` : ''}`,
           cardFields: [
+            ...(isRemote ? [{ label: '设备', value: s.hostLabel ?? s.hostId ?? 'remote' }] : []),
             { label: 'Agent', value: s.runtime.toUpperCase() },
             { label: '工作区', value: wsLabel },
           ],

@@ -19,6 +19,7 @@ import type { WatchdogService } from './watchdogService.js';
 import type { UsageService } from './usageService.js';
 import type { TaskRunnerService } from './taskRunnerService.js';
 import type { NotificationService } from './notificationService.js';
+import type { RemoteHostService } from './remoteHostService.js';
 import { runExecFile } from '../utils/exec.js';
 
 export function toShanghaiDateKey(input: Date | string = new Date()): string {
@@ -88,6 +89,7 @@ export class InboxDigestService {
       usageService: UsageService;
       taskRunner: TaskRunnerService;
       notifier: NotificationService;
+      remoteHosts?: RemoteHostService;
     },
     homeDir = os.homedir()
   ) {
@@ -156,13 +158,15 @@ export class InboxDigestService {
   }
 
   private deduplicateSessions(sessions: AgentSession[]): AgentSession[] {
-    const agyIds = new Set(
-      sessions.filter((s) => s.runtime === 'agy').map((s) => s.externalId)
+    const cliIdsByHost = new Set(
+      sessions
+        .filter((s) => s.runtime === 'agy' || s.runtime === 'claude' || s.runtime === 'codex')
+        .map((s) => `${s.hostId ?? 'local'}::${s.externalId}`)
     );
     return sessions.filter((s) => {
       if (s.runtime === 'botmux') {
         const cliId = s.sourceMeta.cliSessionId;
-        if (typeof cliId === 'string' && agyIds.has(cliId)) {
+        if (typeof cliId === 'string' && cliIdsByHost.has(`${s.hostId ?? 'local'}::${cliId}`)) {
           return false;
         }
       }
@@ -265,6 +269,7 @@ export class InboxDigestService {
 
     for (const s of sessions) {
       if (!s.workspacePath) continue;
+      if (s.hostId && s.hostId !== 'local') continue;
       const ageH = (nowMs - Date.parse(s.lastActivityAt)) / 3600_000;
       if (ageH <= 36 || s.status === 'running' || s.status === 'waiting_input') {
         candidates.add(s.workspacePath);
@@ -376,16 +381,29 @@ export class InboxDigestService {
   }
 
   private buildResumeCommand(s: AgentSession): string | null {
-    if (s.runtime === 'agy') return `agy --resume ${s.externalId}`;
-    if (s.runtime === 'codex') return `codex resume ${s.externalId}`;
-    if (s.runtime === 'botmux') return `tmux attach -t bmx-${s.externalId}`;
-    if (s.workspacePath) return `cd ${JSON.stringify(s.workspacePath)}`;
-    return null;
+    const isRemote = Boolean(s.hostId && s.hostId !== 'local');
+    const sshHost = typeof s.sourceMeta.sshHost === 'string' ? s.sourceMeta.sshHost.trim() : '';
+    let inner: string | null = null;
+    if (s.runtime === 'agy') inner = `agy --resume ${s.externalId}`;
+    else if (s.runtime === 'codex') inner = `codex resume ${s.externalId}`;
+    else if (s.runtime === 'claude') inner = `claude --resume ${s.externalId}`;
+    else if (s.runtime === 'botmux') inner = `tmux attach -t bmx-${s.externalId}`;
+    else if (s.workspacePath) inner = `cd ${JSON.stringify(s.workspacePath)}`;
+
+    if (isRemote && sshHost) {
+      return inner ? `ssh -t ${sshHost} ${JSON.stringify(inner)}` : `ssh ${sshHost}`;
+    }
+    return inner;
   }
 
   private buildOpenApp(s: AgentSession): InboxActionItem['openApp'] {
     if (s.runtime === 'botmux') return 'Feishu';
     if (s.runtime === 'orca') return 'Orca';
+    if (s.hostId && s.hostId !== 'local') {
+      return typeof s.sourceMeta.orcaEnvironment === 'string' && s.sourceMeta.orcaEnvironment
+        ? 'Orca'
+        : 'Terminal';
+    }
     if (s.workspacePath && s.workspacePath.includes('/orca/')) return 'Orca';
     return 'Terminal';
   }
@@ -449,7 +467,85 @@ export class InboxDigestService {
       summary: rt.summary,
     }));
 
+    const hasClaudeSessions = sessions.some((s) => s.runtime === 'claude');
+    const remoteSnaps = this.deps.remoteHosts?.listSnapshots() ?? [];
+    const hasRemoteClaude = remoteSnaps.some(
+      (rs) => rs.config.enabled && rs.runtimes.some((r) => r.id === 'claude')
+    );
+    if ((hasClaudeSessions || hasRemoteClaude) && !runtimePills.some((p) => p.id === 'claude')) {
+      const claudeRunning = runningCountByRuntime.get('claude') ?? 0;
+      runtimePills.push({
+        id: 'claude',
+        name: 'Claude Code',
+        health: claudeRunning > 0 ? 'busy' : 'healthy',
+        runningSessions: claudeRunning,
+        recentErrors1h: 0,
+        summary: claudeRunning > 0 ? `${claudeRunning} 个活跃 Claude 会话` : '已纳入监控（含远端设备）',
+      });
+    }
+
     const allItems: InboxActionItem[] = [];
+
+    // --- P0: Remote host outages / remote down daemons ---
+    let remoteServicesDown = 0;
+    for (const rs of remoteSnaps) {
+      if (!rs.config.enabled) continue;
+      if (rs.status === 'offline') {
+        remoteServicesDown += 1;
+        const key = `remote_offline:${rs.config.id}:${todayKey}`;
+        allItems.push({
+          id: key,
+          bucket: 'p0_alert',
+          kind: 'remote_offline',
+          priority: 'P0',
+          runtime: 'system',
+          hostId: rs.config.id,
+          hostLabel: rs.config.label,
+          title: `远端设备失联：${rs.config.label}`,
+          summary: rs.lastError || `连续 ${rs.consecutiveFailures} 次探测失败，已自动退避重试`,
+          workspacePath: null,
+          repoName: null,
+          gitBranch: null,
+          gitChangeSummary: null,
+          model: rs.config.mode.toUpperCase(),
+          tokensUsed: 0,
+          timestamp: rs.lastCheckedAt ?? new Date(nowMs).toISOString(),
+          durationSec: null,
+          resumeCommand: rs.config.sshHost ? `ssh ${rs.config.sshHost}` : null,
+          openApp: rs.config.orcaEnvironment ? 'Orca' : 'Terminal',
+          acked: ackSet.has(key),
+        });
+      } else if (rs.status === 'online' || rs.status === 'degraded') {
+        for (const rrt of rs.runtimes) {
+          if (rrt.health === 'down') {
+            remoteServicesDown += 1;
+            const key = `remote_rt_down:${rs.config.id}:${rrt.id}:${todayKey}`;
+            allItems.push({
+              id: key,
+              bucket: 'p0_alert',
+              kind: 'daemon_down',
+              priority: 'P0',
+              runtime: rrt.id,
+              hostId: rs.config.id,
+              hostLabel: rs.config.label,
+              title: `[${rs.config.label}] ${rrt.name} 离线`,
+              summary: rrt.summary || '远端守护进程未运行',
+              workspacePath: null,
+              repoName: null,
+              gitBranch: null,
+              gitChangeSummary: null,
+              model: null,
+              tokensUsed: 0,
+              timestamp: rs.lastCheckedAt ?? new Date(nowMs).toISOString(),
+              durationSec: null,
+              resumeCommand: rs.config.sshHost ? `ssh ${rs.config.sshHost}` : null,
+              openApp: rs.config.orcaEnvironment ? 'Orca' : 'Terminal',
+              acked: ackSet.has(key),
+            });
+          }
+        }
+      }
+    }
 
     // --- P0: Real daemon outages, real 1h error storms, errored/stalled live sessions ---
     for (const rt of runtimes) {
@@ -499,8 +595,9 @@ export class InboxDigestService {
     }
 
     for (const s of sessions) {
+      const isRemote = Boolean(s.hostId && s.hostId !== 'local');
       const ageMin = (nowMs - Date.parse(s.lastActivityAt)) / 60_000;
-      const repo = this.findRepoForWorkspace(s.workspacePath, repos);
+      const repo = isRemote ? null : this.findRepoForWorkspace(s.workspacePath, repos);
       const tokensUsed = getTokens(s);
 
       if (s.status === 'errored' && ageMin <= 720) {
@@ -511,6 +608,8 @@ export class InboxDigestService {
           kind: 'error_loop',
           priority: 'P0',
           runtime: s.runtime,
+          hostId: s.hostId ?? 'local',
+          hostLabel: s.hostLabel ?? 'Mac 本机',
           title: s.title,
           summary: s.preview || '会话最近一次模型响应异常中断',
           workspacePath: s.workspacePath,
@@ -534,6 +633,8 @@ export class InboxDigestService {
           kind: 'session_stalled',
           priority: 'P1',
           runtime: s.runtime,
+          hostId: s.hostId ?? 'local',
+          hostLabel: s.hostLabel ?? 'Mac 本机',
           title: s.title,
           summary: `已 ${Math.round(ageMin)} 分钟无新输出 · ${s.preview || '建议检查是否卡在工具调用或等待确认'}`,
           workspacePath: s.workspacePath,
@@ -581,7 +682,8 @@ export class InboxDigestService {
       if (s.status !== 'waiting_input') continue;
       const ageMin = (nowMs - Date.parse(s.lastActivityAt)) / 60_000;
       if (ageMin > 720) continue;
-      const repo = this.findRepoForWorkspace(s.workspacePath, repos);
+      const isRemote = Boolean(s.hostId && s.hostId !== 'local');
+      const repo = isRemote ? null : this.findRepoForWorkspace(s.workspacePath, repos);
       const key = `session_wait:${s.id}:${s.lastActivityAt}`;
       allItems.push({
         id: key,
@@ -589,6 +691,8 @@ export class InboxDigestService {
         kind: 'session_waiting',
         priority: 'P1',
         runtime: s.runtime,
+        hostId: s.hostId ?? 'local',
+        hostLabel: s.hostLabel ?? 'Mac 本机',
         title: s.title,
         summary: String(s.sourceMeta.lastReply || s.preview || '等待你确认或回复下一步'),
         workspacePath: s.workspacePath,
@@ -643,7 +747,8 @@ export class InboxDigestService {
       if (toShanghaiDateKey(s.lastActivityAt) === todayKey) {
         deliveredTodayCount += 1;
       }
-      const repo = this.findRepoForWorkspace(s.workspacePath, repos);
+      const isRemote = Boolean(s.hostId && s.hostId !== 'local');
+      const repo = isRemote ? null : this.findRepoForWorkspace(s.workspacePath, repos);
       const key = `session_done:${s.id}:${s.lastActivityAt}`;
       allItems.push({
         id: key,
@@ -651,6 +756,8 @@ export class InboxDigestService {
         kind: 'session_completed',
         priority: 'P2',
         runtime: s.runtime,
+        hostId: s.hostId ?? 'local',
+        hostLabel: s.hostLabel ?? 'Mac 本机',
         title: s.title,
         summary: conclusion || '会话已完成并进入空闲状态',
         workspacePath: s.workspacePath,
@@ -700,13 +807,16 @@ export class InboxDigestService {
     // --- P3: Truly running right now ---
     for (const s of sessions) {
       if (s.status !== 'running') continue;
-      const repo = this.findRepoForWorkspace(s.workspacePath, repos);
+      const isRemote = Boolean(s.hostId && s.hostId !== 'local');
+      const repo = isRemote ? null : this.findRepoForWorkspace(s.workspacePath, repos);
       allItems.push({
         id: `session_run:${s.id}`,
         bucket: 'p3_running',
         kind: 'session_running',
         priority: 'P2',
         runtime: s.runtime,
+        hostId: s.hostId ?? 'local',
+        hostLabel: s.hostLabel ?? 'Mac 本机',
         title: s.title,
         summary: s.preview || '正在执行中...',
         workspacePath: s.workspacePath,
@@ -775,12 +885,13 @@ export class InboxDigestService {
         runningNow,
         deliveredToday: deliveredTodayCount,
         commitsToday,
-        servicesDown: runtimes.filter((r) => r.health === 'down').length,
+        servicesDown: runtimes.filter((r) => r.health === 'down').length + remoteServicesDown,
         realHeals7d: this.deps.watchdog.countRealHeals(7),
         todayTokens: usage.todayTokens,
         cacheHitRate30d: usage.cacheHitRate30d,
       },
       runtimes: runtimePills,
+      hosts: this.deps.remoteHosts?.getInboxHostPills(sessions) ?? [],
       items: visibleItems,
       ackedCount,
       lastWatchdogRunAt: this.deps.watchdog.getLastRunAt(),
@@ -929,6 +1040,8 @@ export class InboxDigestService {
       .map((s) => ({
         id: s.id,
         runtime: s.runtime,
+        hostId: s.hostId ?? 'local',
+        hostLabel: s.hostLabel ?? 'Mac 本机',
         title: s.title,
         status: s.status,
         conclusion: String(s.sourceMeta.lastReply || s.preview || '').slice(0, 220),

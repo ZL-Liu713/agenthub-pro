@@ -55,7 +55,27 @@ cat > "$PLIST" <<EOF
 </plist>
 EOF
 
-launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
-launchctl bootstrap "gui/${UID_NUM}" "$PLIST"
-launchctl kickstart -k "gui/${UID_NUM}/${LABEL}"
+if launchctl print "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1; then
+  launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
+  for _ in 1 2 3 4 5; do
+    if ! launchctl print "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.3
+  done
+fi
+OLD_PIDS="$(lsof -ti :"${PORT}" -sTCP:LISTEN 2>/dev/null || true)"
+if [[ -n "${OLD_PIDS}" ]]; then
+  kill -TERM ${OLD_PIDS} 2>/dev/null || true
+  sleep 0.6
+  OLD_PIDS="$(lsof -ti :"${PORT}" -sTCP:LISTEN 2>/dev/null || true)"
+  if [[ -n "${OLD_PIDS}" ]]; then
+    kill -KILL ${OLD_PIDS} 2>/dev/null || true
+  fi
+fi
+if launchctl print "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1; then
+  launchctl kickstart -k "gui/${UID_NUM}/${LABEL}"
+else
+  launchctl bootstrap "gui/${UID_NUM}" "$PLIST"
+fi
 echo "[AgentHub_Pro] Installed & started ${LABEL} on http://127.0.0.1:${PORT}"

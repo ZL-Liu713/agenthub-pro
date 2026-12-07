@@ -15,6 +15,7 @@ import {
   X,
   FileText,
   RefreshCw,
+  Server,
 } from 'lucide-react';
 import type { ActionInboxSnapshot, AgentSession, InboxActionItem, InboxBucket } from '@agenthub/shared';
 import { api, formatRelativeTime, type SessionGitContext } from '../api/client';
@@ -33,6 +34,7 @@ function fmtTokens(n: number): string {
 const RUNTIME_LABELS: Record<string, string> = {
   agy: 'AGY',
   codex: 'Codex',
+  claude: 'Claude',
   orca: 'Orca',
   botmux: 'Botmux',
   'cc-connect': 'cc-connect',
@@ -86,6 +88,7 @@ export function InboxPage({
 }) {
   const [snap, setSnap] = useState<ActionInboxSnapshot | null>(null);
   const [filter, setFilter] = useState<FilterKey>('all');
+  const [hostFilter, setHostFilter] = useState<string>('all');
   const [includeAcked, setIncludeAcked] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [drawer, setDrawer] = useState<{
@@ -112,8 +115,14 @@ export function InboxPage({
     void load();
   }, [refreshSignal, includeAcked]);
 
-  const counts = useMemo(() => {
+  const hostFilteredItems = useMemo(() => {
     const items = snap?.items ?? [];
+    if (hostFilter === 'all') return items;
+    return items.filter((i) => (i.hostId ?? 'local') === hostFilter);
+  }, [snap, hostFilter]);
+
+  const counts = useMemo(() => {
+    const items = hostFilteredItems;
     return {
       all: items.length,
       p0_alert: items.filter((i) => i.bucket === 'p0_alert').length,
@@ -121,16 +130,16 @@ export function InboxPage({
       p2_delivered: items.filter((i) => i.bucket === 'p2_delivered').length,
       p3_running: items.filter((i) => i.bucket === 'p3_running').length,
     };
-  }, [snap]);
+  }, [hostFilteredItems]);
 
   const grouped = useMemo(() => {
     const order: InboxBucket[] = ['p0_alert', 'p1_waiting', 'p2_delivered', 'p3_running'];
-    const items = snap?.items ?? [];
+    const items = hostFilteredItems;
     return order
       .filter((b) => filter === 'all' || filter === b)
       .map((b) => ({ bucket: b, items: items.filter((i) => i.bucket === b) }))
       .filter((g) => g.items.length > 0);
-  }, [snap, filter]);
+  }, [hostFilteredItems, filter]);
 
   const copyText = async (text: string, label: string) => {
     try {
@@ -397,7 +406,16 @@ export function InboxPage({
             </div>
           );
         })}
-        <div className="ml-auto flex items-center gap-2 text-[11px] text-slate-500">
+        <div className="ml-auto flex items-center gap-3 text-[11px] text-slate-500">
+          <button
+            onClick={() => onNavigate('remote')}
+            className="inline-flex items-center gap-1 text-violet-300 hover:text-violet-200"
+          >
+            <Server className="h-3.5 w-3.5" />
+            {(snap.hosts?.filter((h) => !h.isLocal).length ?? 0) > 0
+              ? `管理设备 (${snap.hosts!.filter((h) => !h.isLocal).length})`
+              : '+ 接入远端'}
+          </button>
           <button
             onClick={() => onNavigate('digest')}
             className="inline-flex items-center gap-1 text-indigo-300 hover:text-indigo-200"
@@ -409,6 +427,61 @@ export function InboxPage({
           </button>
         </div>
       </div>
+
+      {/* Multi-host device selector strip (shown when remote hosts are enabled) */}
+      {(snap.hosts?.length ?? 0) > 1 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800/80 bg-slate-900/40 px-3.5 py-2 text-xs">
+          <span className="mr-1 text-[11px] font-medium text-slate-500">设备</span>
+          <button
+            onClick={() => setHostFilter('all')}
+            className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+              hostFilter === 'all'
+                ? 'bg-slate-800 text-white ring-1 ring-slate-600'
+                : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+            }`}
+          >
+            全部设备
+          </button>
+          {snap.hosts!.map((h) => {
+            const active = hostFilter === h.id;
+            const dot =
+              h.status === 'offline'
+                ? 'bg-rose-500'
+                : h.status === 'degraded'
+                  ? 'bg-amber-400'
+                  : h.runningSessions > 0
+                    ? 'bg-cyan-400 animate-pulse'
+                    : h.status === 'online'
+                      ? 'bg-emerald-400'
+                      : 'bg-slate-500';
+            return (
+              <button
+                key={h.id}
+                onClick={() => setHostFilter(active ? 'all' : h.id)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition ${
+                  active
+                    ? 'border-violet-400/60 bg-violet-500/15 text-white'
+                    : 'border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-600'
+                }`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${dot}`} />
+                <span className={h.isLocal ? 'font-medium' : 'font-mono font-medium'}>
+                  {h.label}
+                </span>
+                {h.runningSessions > 0 && (
+                  <span className="font-mono text-cyan-300">{h.runningSessions}</span>
+                )}
+                {h.gpuSummary && (
+                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                    {h.gpuSummary}
+                  </span>
+                )}
+                {h.status === 'offline' && <span className="text-rose-400">离线</span>}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* Filter & bulk action bar */}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -541,6 +614,12 @@ export function InboxPage({
                         <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-300">
                           {RUNTIME_LABELS[item.runtime] ?? item.runtime}
                         </span>
+                        {item.hostId && item.hostId !== 'local' && (
+                          <span className="inline-flex items-center gap-1 rounded bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-violet-300 ring-1 ring-inset ring-violet-500/30">
+                            <Server className="h-2.5 w-2.5" />
+                            {item.hostLabel ?? item.hostId}
+                          </span>
+                        )}
                         {item.kind === 'task_human' && <Badge value={item.priority} />}
                         {item.kind === 'l2_approval' && <Badge value="L2" label="L2 审批" />}
                         {item.kind === 'session_stalled' && <Badge value="stalled" label="停滞" />}
@@ -596,6 +675,7 @@ export function InboxPage({
                       ) : (
                         <>
                           {item.kind === 'daemon_down' &&
+                            (!item.hostId || item.hostId === 'local') &&
                             (item.runtime === 'botmux' || item.runtime === 'cc-connect') && (
                               <button
                                 disabled={isBusy}
@@ -658,7 +738,7 @@ export function InboxPage({
                             </>
                           )}
 
-                          {item.workspacePath && (
+                          {item.workspacePath && (!item.hostId || item.hostId === 'local') && (
                             <button
                               title={`打开目录：${item.workspacePath}`}
                               onClick={() =>
@@ -681,7 +761,7 @@ export function InboxPage({
                             </button>
                           )}
 
-                          {!item.workspacePath &&
+                          {(!item.workspacePath || (item.hostId && item.hostId !== 'local')) &&
                             (item.openApp === 'Feishu' || item.openApp === 'Orca') && (
                               <button
                                 onClick={() =>
@@ -759,6 +839,12 @@ export function InboxPage({
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <Badge value={drawer.session?.status ?? 'idle'} />
+                  {drawer.item.hostId && drawer.item.hostId !== 'local' && (
+                    <span className="inline-flex items-center gap-1 rounded bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] text-violet-300 ring-1 ring-violet-500/30">
+                      <Server className="h-2.5 w-2.5" />
+                      {drawer.item.hostLabel ?? drawer.item.hostId}
+                    </span>
+                  )}
                   <span className="font-mono text-[11px] text-slate-400">
                     {RUNTIME_LABELS[drawer.item.runtime] ?? drawer.item.runtime}
                     {drawer.item.model ? ` / ${drawer.item.model}` : ''}
@@ -781,7 +867,7 @@ export function InboxPage({
 
             {/* Action toolbar */}
             <div className="flex flex-wrap items-center gap-2 border-b border-slate-800/80 bg-slate-950/50 px-5 py-3 text-xs">
-              {drawer.item.workspacePath && (
+              {drawer.item.workspacePath && (!drawer.item.hostId || drawer.item.hostId === 'local') && (
                 <>
                   <button
                     onClick={() =>

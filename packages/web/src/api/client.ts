@@ -2,12 +2,16 @@ import type {
   ActionInboxSnapshot,
   AgentSession,
   DailyDigestReport,
+  DiscoveredRemoteCandidate,
   HealActionRecord,
   McpServerAsset,
   OverviewStats,
   PlatformSettings,
   RadarItem,
   RadarReport,
+  RemoteHostConfig,
+  RemoteHostMode,
+  RemoteHostSnapshot,
   RuntimeSnapshot,
   SkillAsset,
   TaskEvent,
@@ -100,10 +104,11 @@ export const api = {
     request<{ items: RuntimeSnapshot[] }>(`/api/runtimes${refresh ? '?refresh=true' : ''}`),
   refreshRuntimes: () => request<{ items: RuntimeSnapshot[] }>('/api/runtimes/refresh', { method: 'POST' }),
 
-  getSessions: (params?: { runtime?: string; status?: string; q?: string; refresh?: boolean }) => {
+  getSessions: (params?: { runtime?: string; status?: string; hostId?: string; q?: string; refresh?: boolean }) => {
     const sp = new URLSearchParams();
     if (params?.runtime) sp.set('runtime', params.runtime);
     if (params?.status) sp.set('status', params.status);
+    if (params?.hostId) sp.set('hostId', params.hostId);
     if (params?.q) sp.set('q', params.q);
     if (params?.refresh) sp.set('refresh', 'true');
     const qs = sp.toString();
@@ -248,6 +253,50 @@ export const api = {
   }) => request<TaskRunRecord>('/api/dispatch', { method: 'POST', body: JSON.stringify(body) }),
   cancelRun: (runId: string) =>
     request<TaskRunRecord>(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' }),
+
+  getRemoteHosts: () => request<{ items: RemoteHostSnapshot[] }>('/api/remote-hosts'),
+  discoverRemoteHosts: () =>
+    request<{ items: DiscoveredRemoteCandidate[] }>('/api/remote-hosts/discover'),
+  testRemoteHost: (body: { mode?: RemoteHostMode; sshHost?: string; orcaEnvironment?: string }) =>
+    request<{
+      ok: boolean;
+      channelUsed: 'ssh' | 'orca' | null;
+      latencyMs: number | null;
+      summary: string;
+      error?: string;
+    }>('/api/remote-hosts/test', { method: 'POST', body: JSON.stringify(body) }),
+  addRemoteHost: (body: {
+    id?: string;
+    label: string;
+    mode?: RemoteHostMode;
+    sshHost?: string;
+    orcaEnvironment?: string;
+    enabled?: boolean;
+    pollIntervalSec?: number;
+    watchGpu?: boolean;
+    alertOnGpuDrop?: boolean;
+    probeNow?: boolean;
+  }) =>
+    request<{ config: RemoteHostConfig; snapshot: RemoteHostSnapshot }>('/api/remote-hosts', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateRemoteHost: (
+    id: string,
+    patch: Partial<RemoteHostConfig> & { probeNow?: boolean }
+  ) =>
+    request<{ config: RemoteHostConfig; snapshot: RemoteHostSnapshot }>(
+      `/api/remote-hosts/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) }
+    ),
+  deleteRemoteHost: (id: string) =>
+    request<{ ok: boolean }>(`/api/remote-hosts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  probeRemoteHost: (id: string) =>
+    request<RemoteHostSnapshot>(`/api/remote-hosts/${encodeURIComponent(id)}/probe`, {
+      method: 'POST',
+    }),
+  probeAllRemoteHosts: () =>
+    request<{ items: RemoteHostSnapshot[] }>('/api/remote-hosts/probe-all', { method: 'POST' }),
 };
 
 export function formatRelativeTime(iso: string | null | undefined): string {

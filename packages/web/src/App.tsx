@@ -12,12 +12,14 @@ import {
   Play,
   Radar,
   Radio,
+  Server,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
 import { api } from './api/client';
 import { InboxPage } from './pages/InboxPage';
 import { DigestPage } from './pages/DigestPage';
+import { RemoteHostsPage } from './pages/RemoteHostsPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { TasksPage } from './pages/TasksPage';
 import { AgentsSessionsPage } from './pages/AgentsSessionsPage';
@@ -29,6 +31,7 @@ import { AuditSettingsPage } from './pages/AuditSettingsPage';
 const PRIMARY_NAV = [
   { id: 'inbox', label: '行动收件箱', icon: Inbox },
   { id: 'digest', label: '今日复盘', icon: FileText },
+  { id: 'remote', label: '远端设备', icon: Server },
 ] as const;
 
 const SECONDARY_NAV = [
@@ -281,6 +284,9 @@ export function App() {
           )}
           {activeTab === 'digest' && (
             <DigestPage refreshSignal={refreshSignal} onToast={showToast} />
+          )}
+          {activeTab === 'remote' && (
+            <RemoteHostsPage refreshSignal={refreshSignal} onToast={showToast} />
           )}
           {activeTab === 'overview' && (
             <OverviewPage refreshSignal={refreshSignal} onNavigate={handleNavigate} />

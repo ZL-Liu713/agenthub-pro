@@ -8,7 +8,9 @@ Built to unify observability and low-noise notifications across local AI coding 
 
 - **Calm Focus Inbox (`行动收件箱`)**: Replaces noisy dashboard sprawl with 4 urgency buckets — `P0 异常` (alerts), `P1 等你拍板` (waiting for input / manual tasks), `P2 今日交付` (completed sessions ready for review), and `P3 在跑` (active runs) — with persistent acknowledgements, cross-runtime dedup, and a slide-over transcript + Git diff drawer.
 - **Daily Digest (`今日复盘`)**: Auto-summarizes daily sessions, Git commits & dirty working trees across local repos, and Token attribution by runtime/model. Supports one-click Markdown copy and optional scheduled evening push (`20:30` by default, once-per-day guard, skips quiet days).
-- **Native macOS Menu Bar Widget (`AgentHubMenuBar.app`)**: Zero-dependency Swift 5 / AppKit / SwiftUI micro-widget (`LSUIElement = true`, no Dock icon) with compact status badges (`!N`, `⚡N`, `✋N`, `✓N`), dark native popover, live SSE sync, fresh-on-open fetch (`?fresh=1`), and one-click local jumps (Terminal / Finder / Orca / Feishu / Lark).
+- **Native macOS Menu Bar Widget (`AgentHubMenuBar.app`)**: Zero-dependency Swift 5 / AppKit / SwiftUI micro-widget (`LSUIElement = true`, no Dock icon) with compact status badges (`!N`, `⚡N`, `✋N`, `✓N`), multi-host filter strip with live GPU utilization, dark native popover, live SSE sync, fresh-on-open fetch (`?fresh=1`), and one-click local jumps (Terminal / Finder / Orca / Feishu / Lark).
+- **Multi-Host Remote Device Monitoring (`远端设备`)**: Zero-install monitoring for Linux / GPU servers via SSH `ControlMaster` connection reuse and a stateless read-only Python 3 probe (zero files written on the remote host, zero remote daemons), with automatic fallback to Orca paired environments (`orca --environment`). Tracks remote CPU/RAM/Load, `nvidia-smi` GPUs & compute processes, and **AGY / Claude Code / Codex (read-only) / Botmux** sessions, with one-click discovery from `~/.ssh/config` and Orca.
+- **Background-Task Aware Status Detection**: Recognizes AGY reactive-wakeup background tasks (`task-*.log` live writes & open `RUNNING` handles) and active child subagents so sessions running background commands stay `running` instead of prematurely flipping to `completed`.
 - **Fast / Slow Split Refresh Loop**:
   - **Fast loop (5s, zero subprocesses, ~5–20ms)**: `stat`s transcript files with per-file `(mtimeMs, size)` caching, emits SSE `inbox_updated` only on real state transitions, and ends AGY `running` state immediately on final replies.
   - **Slow Watchdog loop (dynamic, default 60s, hot-reloaded)**: Full process health checks, daemon log severity/timestamp parsing (last 60 min `ERROR` only), SLA reminders, and optional self-healing.
@@ -77,6 +79,7 @@ All personal integrations live outside the repository under `~/.agenthub-pro/` o
 
 | File / Env Var | Purpose |
 | :--- | :--- |
+| `~/.agenthub-pro/remote-hosts.json` | Remote SSH / Orca server list managed via the `远端设备` page (`chmod 600`, never committed to Git). |
 | `~/.agenthub-pro/workspaces.json` | Custom workspace presets for task dispatch (`[{"label":"My App","path":"/path/to/repo"}]`). Auto-discovers Git repos in `~/projects` if omitted. |
 | `~/.agenthub-pro/l3-patterns.json` | Extra case-insensitive regex strings blocked as L3 forbidden commands (`["my-prod-cli\\s+deploy"]`). |
 | `~/.agenthub-pro/workstreams.md` | Optional Markdown table file synced every 5 min into the task list (override path with `AGENTHUB_WORKSTREAMS_FILE`). |

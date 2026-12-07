@@ -14,4 +14,6 @@ dist/
 cloud-sync.json
 l3-patterns.json
 workspaces.json
+remote-hosts.json
+ssh-mux/
 coverage/

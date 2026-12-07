@@ -1,0 +1,2055 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  AgentSession,
+  DiscoveredRemoteCandidate,
+  InboxHostPill,
+  RemoteComputeProcess,
+  RemoteGpuMetric,
+  RemoteHostConfig,
+  RemoteHostMode,
+  RemoteHostSnapshot,
+  RemoteRuntimeInfo,
+  RuntimeHealth,
+  RuntimeKind,
+  SessionStatus,
+} from '@agenthub/shared';
+import type { AppDatabase } from '../db/database.js';
+import type { SessionService } from './sessionService.js';
+import type { NotificationService } from './notificationService.js';
+import { runExecFile } from '../utils/exec.js';
+
+const SAFE_HOST_RE = /^[a-zA-Z0-9._@:-]{1,128}$/;
+const SAFE_ENV_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
+
+export function isValidRemoteTarget(value: string, kind: 'ssh' | 'orca'): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith('-')) return false;
+  return kind === 'ssh' ? SAFE_HOST_RE.test(trimmed) : SAFE_ENV_RE.test(trimmed);
+}
+
+export function slugifyHostId(raw: string): string {
+  const slug = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return slug || `host-${Date.now().toString(36)}`;
+}
+
+function resolveOrcaBin(): string {
+  const appBin = '/Applications/Orca.app/Contents/Resources/bin/orca';
+  if (fs.existsSync(appBin)) return appBin;
+  return 'orca';
+}
+
+function runCommandWithStdin(
+  cmd: string,
+  args: string[],
+  stdinText: string,
+  timeoutMs: number
+): Promise<{ ok: boolean; stdout: string; stderr: string; code: number | null; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timedOut = false;
+
+    const child = spawn(cmd, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      shell: false,
+    });
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      child.kill('SIGTERM');
+      setTimeout(() => {
+        if (!settled) child.kill('SIGKILL');
+      }, 800);
+    }, timeoutMs);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (stdout.length < 2_000_000) {
+        stdout += chunk.toString('utf8');
+      }
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderr.length < 64_000) {
+        stderr += chunk.toString('utf8');
+      }
+    });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok: false, stdout, stderr: err.message, code: null, timedOut });
+    });
+
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok: code === 0 && !timedOut, stdout, stderr, code, timedOut });
+    });
+
+    child.stdin.on('error', () => {
+      // ignore EPIPE if remote exits early
+    });
+    child.stdin.end(stdinText, 'utf8');
+  });
+}
+
+/**
+ * Self-contained, strictly read-only Python 3 probe executed over stdin via SSH.
+ * Writes ZERO files on the remote host and opens all SQLite stores read-only.
+ */
+const REMOTE_PROBE_PY = String.raw`
+import glob, html, json, os, platform, re, socket, sqlite3, subprocess, time
+from datetime import datetime, timezone
+
+NOW = time.time()
+HOME = os.path.expanduser("~")
+
+def iso(ts):
+    try:
+        return datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    except Exception:
+        return datetime.now(tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+def parse_iso_ts(val):
+    if not val:
+        return None
+    s = str(val).strip()
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return None
+
+def clean_text(raw, max_len=260):
+    if not raw:
+        return ""
+    t = html.unescape(str(raw))
+    t = re.sub(r"<botmux_routing>[\s\S]*?</botmux_routing>", "", t, flags=re.I).strip()
+    t = re.sub(r"^基础通信见\s*(?:<botmux_routing>[\s\S]*)?$", "", t, flags=re.I).strip()
+    t = re.sub(r"^基础通信见\s*[。.]\s*", "", t, flags=re.I).strip()
+    t = re.sub(r"\x60\x60\x60[\s\S]*?\x60\x60\x60", " [code] ", t)
+    t = re.sub(r"</?[a-z_]+>", " ", t, flags=re.I)
+    t = re.sub(r"\[([^\]]+)\]\((?:file|https?)://[^)]+\)", r"\1", t)
+    t = re.sub(r"[#>*\x60]", "", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:max_len]
+
+def asks_for_input(raw):
+    if not raw:
+        return False
+    t = re.sub(r"\x60\x60\x60[\s\S]*?\x60\x60\x60", "", str(raw)).strip()
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()][-2:]
+    if not lines:
+        return False
+    tail = " ".join(lines)
+    if re.search(r"https?://\S*\?\S*$", tail):
+        return False
+    if re.search(r"[？?]\s*[)）\"'”’*]*$", tail) and len(tail) >= 8:
+        return True
+    return bool(re.search(r"(请确认|请选择|请回复|是否需要|是否继续|要我继续|需要我.*吗|告诉我你的|你希望先|哪一个方案|proceed\?|confirm\?)", tail, re.I))
+
+def read_tail_lines(path, max_lines=90, max_bytes=200000):
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                f.readline()
+            data = f.read().decode("utf-8", errors="replace")
+        return data.splitlines()[-max_lines:]
+    except Exception:
+        return []
+
+def read_head_lines(path, max_lines=30, max_bytes=32000):
+    try:
+        with open(path, "rb") as f:
+            data = f.read(max_bytes).decode("utf-8", errors="replace")
+        return data.splitlines()[:max_lines]
+    except Exception:
+        return []
+
+def run_cmd(argv, timeout=3.5):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return r.returncode == 0, r.stdout or ""
+    except Exception:
+        return False, ""
+
+def open_ro_sqlite(db_path):
+    if not os.path.exists(db_path):
+        return None
+    for uri in (f"file:{db_path}?mode=ro", f"file:{db_path}?mode=ro&immutable=1"):
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=1.2)
+            conn.row_factory = sqlite3.Row
+            return conn
+        except Exception:
+            continue
+    return None
+
+# 1. Host system stats
+uptime_sec = None
+try:
+    with open("/proc/uptime", "r") as f:
+        uptime_sec = int(float(f.read().split()[0]))
+except Exception:
+    pass
+
+load1 = load5 = load15 = None
+try:
+    l1, l5, l15 = os.getloadavg()
+    load1, load5, load15 = round(l1, 2), round(l5, 2), round(l15, 2)
+except Exception:
+    pass
+
+mem_total_mb = mem_used_mb = mem_pct = None
+try:
+    mi = {}
+    with open("/proc/meminfo", "r") as f:
+        for ln in f:
+            parts = ln.split()
+            if len(parts) >= 2:
+                mi[parts[0].rstrip(":")] = int(parts[1])
+    if "MemTotal" in mi:
+        total_kb = mi["MemTotal"]
+        avail_kb = mi.get("MemAvailable", mi.get("MemFree", 0))
+        used_kb = max(0, total_kb - avail_kb)
+        mem_total_mb = round(total_kb / 1024.0, 1)
+        mem_used_mb = round(used_kb / 1024.0, 1)
+        mem_pct = round((used_kb / total_kb) * 100.0, 1) if total_kb > 0 else 0.0
+except Exception:
+    pass
+
+# 2. GPUs & GPU compute apps
+gpus = []
+gpu_pid_mem = {}
+ok, out = run_cmd(["nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"], timeout=3.0)
+if ok and out.strip():
+    for ln in out.strip().splitlines():
+        cols = [c.strip() for c in ln.split(",")]
+        if len(cols) >= 5:
+            try:
+                gpus.append({
+                    "index": int(cols[0]),
+                    "name": cols[1],
+                    "utilPercent": float(cols[2]) if cols[2] not in ("", "N/A", "[N/A]") else 0.0,
+                    "memUsedMb": float(cols[3]) if cols[3] not in ("", "N/A", "[N/A]") else 0.0,
+                    "memTotalMb": float(cols[4]) if cols[4] not in ("", "N/A", "[N/A]") else 0.0,
+                    "tempC": float(cols[5]) if len(cols) > 5 and cols[5] not in ("", "N/A", "[N/A]") else None,
+                })
+            except Exception:
+                pass
+    ok2, out2 = run_cmd(["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"], timeout=2.5)
+    if ok2 and out2.strip():
+        for ln in out2.strip().splitlines():
+            cols = [c.strip() for c in ln.split(",")]
+            if len(cols) >= 2:
+                try:
+                    pid = int(cols[0])
+                    mb = float(cols[1]) if cols[1] not in ("", "N/A", "[N/A]") else 0.0
+                    gpu_pid_mem[pid] = gpu_pid_mem.get(pid, 0.0) + mb
+                except Exception:
+                    pass
+
+# 3. Process table
+procs = []
+my_pid = os.getpid()
+ok, pout = run_cmd(["ps", "-eo", "pid,pcpu,pmem,rss,etime,comm,args", "--no-headers"], timeout=3.0)
+if not ok:
+    ok, pout = run_cmd(["ps", "-eo", "pid,pcpu,pmem,rss,etime,comm,args"], timeout=3.0)
+if ok:
+    for ln in pout.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("PID"):
+            continue
+        parts = s.split(None, 6)
+        if len(parts) < 6:
+            continue
+        try:
+            pid = int(parts[0])
+            if pid == my_pid:
+                continue
+            procs.append({
+                "pid": pid,
+                "cpu": float(parts[1]),
+                "memPct": float(parts[2]),
+                "rssMb": round(int(parts[3]) / 1024.0, 1),
+                "etime": parts[4],
+                "comm": parts[5],
+                "args": parts[6] if len(parts) > 6 else parts[5],
+            })
+        except Exception:
+            pass
+
+compute_procs = []
+for p in procs:
+    gmem = gpu_pid_mem.get(p["pid"])
+    if gmem is not None or (p["cpu"] >= 40.0 and not re.search(r"\b(ps|nvidia-smi|sshd)\b", p["comm"])):
+        compute_procs.append({
+            "pid": p["pid"],
+            "cpuPercent": round(p["cpu"], 1),
+            "memPercent": round(p["memPct"], 1),
+            "elapsed": p["etime"],
+            "gpuMemMb": round(gmem, 1) if gmem is not None else None,
+            "command": p["args"][:180],
+        })
+compute_procs.sort(key=lambda x: ((x["gpuMemMb"] or 0.0) * 10 + x["cpuPercent"]), reverse=True)
+compute_procs = compute_procs[:8]
+
+def summarize_rt_procs(predicate):
+    matched = [p for p in procs if predicate(p)]
+    return (
+        len(matched),
+        round(sum(p["cpu"] for p in matched), 1),
+        round(sum(p["rssMb"] for p in matched), 1),
+    )
+
+brain_proc_cmds = [p["args"] for p in procs if "/antigravity-cli/brain/" in p["args"] and "mcp-server" not in p["args"]]
+sessions = []
+cutoff_36h = NOW - 36 * 3600
+
+# 4. AGY sessions (with background task detection!)
+agy_root = os.path.join(HOME, ".gemini", "antigravity-cli")
+agy_brain = os.path.join(agy_root, "brain")
+agy_meta = {}
+agy_parents = {}
+conn = open_ro_sqlite(os.path.join(agy_root, "conversation_summaries.db"))
+if conn:
+    try:
+        for r in conn.execute("SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, agent_name, not_fully_idle, killed, last_user_input_time FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 200"):
+            agy_meta[str(r["conversation_id"])] = dict(r)
+        try:
+            for pr in conn.execute("SELECT conversation_id, parent_id FROM conversation_parents"):
+                agy_parents[str(pr["conversation_id"])] = str(pr["parent_id"])
+        except Exception:
+            pass
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+agy_candidates = {}
+if os.path.isdir(agy_brain):
+    try:
+        for cid in os.listdir(agy_brain):
+            tp = os.path.join(agy_brain, cid, ".system_generated", "logs", "transcript.jsonl")
+            if os.path.isfile(tp):
+                mt = os.path.getmtime(tp)
+                if mt >= cutoff_36h:
+                    agy_candidates[cid] = (tp, mt)
+    except Exception:
+        pass
+
+for cid, row in agy_meta.items():
+    if cid in agy_candidates:
+        continue
+    ts = parse_iso_ts(row.get("last_modified_time")) or 0
+    if ts >= cutoff_36h or row.get("not_fully_idle") == 1 or "RUNNING" in str(row.get("status") or "").upper():
+        tp = os.path.join(agy_brain, cid, ".system_generated", "logs", "transcript.jsonl")
+        mt = os.path.getmtime(tp) if os.path.isfile(tp) else 0
+        agy_candidates[cid] = (tp, mt)
+
+agy_sessions = []
+for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], reverse=True)[:40]:
+    row = agy_meta.get(cid, {})
+    killed = int(row.get("killed") or 0) == 1
+    raw_status = str(row.get("status") or "").upper()
+    explicit_run = (not killed) and ("RUNNING" in raw_status or int(row.get("not_fully_idle") or 0) == 1)
+    explicit_wait = (not killed) and ("WAIT" in raw_status)
+    db_ts = parse_iso_ts(row.get("last_modified_time")) or 0
+
+    lines = read_tail_lines(tp, 100, 220000) if tp and os.path.isfile(tp) else []
+    last_reply = last_reply_raw = model = last_type = None
+    first_user = None
+    active_tools = []
+    asked_q = ended_final = has_err = False
+    tokens = 0
+    started_bg = {}
+    finished_bg = set()
+    finished_short = set()
+    prev_sched = prev_daemon = False
+
+    for ln in lines:
+        if not ln.startswith("{"):
+            continue
+        try:
+            obj = json.loads(ln)
+        except Exception:
+            continue
+        t = obj.get("type")
+        if t:
+            last_type = t
+        if obj.get("model"):
+            model = obj.get("model")
+        raw_txt = str(obj.get("content") or obj.get("text") or "")
+
+        if t in ("SYSTEM_MESSAGE", "GENERIC"):
+            for m in re.finditer(r'Task id "([0-9a-f-]{8,}/task-\d+)" finished|(?:Killed|Cancelled|Canceled|Stopped|Terminated)\s+task[: ]+"?([0-9a-f-]{8,}/task-\d+)', raw_txt, re.I):
+                tid = m.group(1) or m.group(2)
+                if tid:
+                    finished_bg.add(tid)
+                    finished_short.add(tid.split("/")[-1])
+            if t == "GENERIC" and obj.get("status") == "RUNNING" and not prev_daemon:
+                ms = re.search(r"Tool is running as a background task with task id:\s*([0-9a-f-]{8,}/task-\d+)", raw_txt, re.I)
+                if ms:
+                    fid = ms.group(1)
+                    cm = re.search(r"Created At:\s*([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.+\-Z]+)", raw_txt)
+                    started_bg[fid] = (fid.split("/")[-1], parse_iso_ts(cm.group(1)) if cm else None, prev_sched)
+            prev_sched = prev_daemon = False
+
+        if t == "USER_INPUT" or obj.get("source") == "USER":
+            ended_final = False
+            if not first_user:
+                first_user = clean_text(raw_txt, 100)
+        elif t == "GENERIC":
+            ended_final = False
+        elif t == "PLANNER_RESPONSE":
+            tokens += int(obj.get("input_tokens") or 0) + int(obj.get("output_tokens") or 0) + int(obj.get("cache_read_tokens") or 0)
+            calls = obj.get("tool_calls") if isinstance(obj.get("tool_calls"), list) else []
+            tnames = [str(c.get("name") or (c.get("function") or {}).get("name") or "") for c in calls if isinstance(c, dict)]
+            tnames = [x for x in tnames if x]
+            prev_sched = "schedule" in tnames
+            prev_daemon = any('"IsDaemon":true' in json.dumps(c).replace(" ", "") for c in calls if isinstance(c, dict))
+            if tnames:
+                active_tools = tnames
+                asked_q = "ask_question" in tnames
+                ended_final = False
+            else:
+                active_tools = []
+                asked_q = False
+            stripped = raw_txt.strip()
+            if stripped and stripped not in ("BOTMUX_NOTHING_TO_SEND", "NO_REPLY"):
+                last_reply_raw = stripped
+                last_reply = clean_text(stripped, 280)
+            if not tnames and stripped and obj.get("status") != "RUNNING":
+                ended_final = True
+            st_str = str(obj.get("status") or "")
+            has_err = bool(re.search(r"ERROR|FAIL", st_str, re.I))
+
+    open_bg = [v for k, v in started_bg.items() if k not in finished_bg]
+    bg_ids = []
+    bg_latest_mt = 0
+    tdir = os.path.join(agy_brain, cid, ".system_generated", "tasks")
+    lock_exists = os.path.exists(os.path.join(agy_root, "presence", f"{cid}.lock"))
+    if not killed:
+        for short_id, st_ts, is_sched in open_bg:
+            lp = os.path.join(tdir, f"{short_id}.log")
+            lmt = os.path.getmtime(lp) if os.path.isfile(lp) else 0
+            if lmt > 0 and (NOW - lmt) <= 15 * 60:
+                bg_ids.append(short_id)
+                bg_latest_mt = max(bg_latest_mt, lmt)
+            elif lock_exists and (NOW - (st_ts or tp_mt or 0)) <= (65 if is_sched else 20) * 60:
+                bg_ids.append(short_id)
+                bg_latest_mt = max(bg_latest_mt, lmt)
+        if not bg_ids and open_bg:
+            marker = f"brain/{cid}/"
+            if any(marker in cmd for cmd in brain_proc_cmds):
+                bg_ids = [x[0] for x in open_bg]
+        if not bg_ids and os.path.isdir(tdir):
+            try:
+                for fn in os.listdir(tdir):
+                    if re.match(r"^task-\d+\.log$", fn):
+                        sid = fn[:-4]
+                        if sid in finished_short:
+                            continue
+                        fp = os.path.join(tdir, fn)
+                        st_obj = os.stat(fp)
+                        if st_obj.st_size > 0 and (NOW - st_obj.st_mtime) <= 180:
+                            bg_ids.append(sid)
+                            bg_latest_mt = max(bg_latest_mt, st_obj.st_mtime)
+            except Exception:
+                pass
+
+    eff_ts = max(db_ts, tp_mt, bg_latest_mt) or NOW
+    age_min = (NOW - eff_ts) / 60.0
+    tp_age = (NOW - tp_mt) if tp_mt > 0 else 1e9
+    mid_turn = (not ended_final) and ((active_tools and tp_age <= 120) or (last_type in ("USER_INPUT", "GENERIC") and tp_age <= 120) or tp_age <= 20)
+
+    status = "idle"
+    if killed:
+        status = "idle"
+    elif bg_ids:
+        status = "running"
+    elif has_err and age_min <= 180:
+        status = "errored"
+    elif explicit_wait or (asked_q and age_min <= 720):
+        status = "waiting_input"
+    elif explicit_run or mid_turn:
+        status = "running" if age_min <= 15 else ("stalled" if age_min <= 120 else "idle")
+    elif age_min <= 1440:
+        if last_reply_raw and age_min <= 360 and asks_for_input(last_reply_raw):
+            status = "waiting_input"
+        elif last_reply or int(row.get("step_count") or 0) >= 2:
+            status = "completed"
+
+    ws = str(row.get("workspace_uris") or "").strip()
+    if ws.startswith("["):
+        try:
+            ws = json.loads(ws)[0]
+        except Exception:
+            ws = ""
+    elif "," in ws:
+        ws = ws.split(",")[0].strip()
+    if ws.startswith("file://"):
+        ws = ws[7:]
+    ws = ws or None
+
+    title = clean_text(row.get("title") or first_user or row.get("preview") or cid, 120) or cid
+    preview = (
+        f"后台任务运行中 ({', '.join(bg_ids[:2])}) | {last_reply or clean_text(row.get('preview'), 180)}"
+        if bg_ids else (
+            f"正在调用 {', '.join(active_tools[:3])}"
+            if (status == "running" and active_tools) else (last_reply or clean_text(row.get("preview"), 260))
+        )
+    )
+    agy_sessions.append({
+        "runtime": "agy",
+        "externalId": cid,
+        "title": title,
+        "preview": preview,
+        "workspacePath": ws,
+        "status": status,
+        "model": model or str(row.get("agent_name") or "Antigravity"),
+        "gitBranch": None,
+        "stepCount": int(row.get("step_count") or len(lines)),
+        "tokensUsed": tokens,
+        "lastActivityAt": iso(eff_ts),
+        "lastUserInputAt": iso(parse_iso_ts(row.get("last_user_input_time"))) if row.get("last_user_input_time") else None,
+        "sourceMeta": {
+            "lastReply": last_reply,
+            "activeTools": active_tools,
+            "activeBgTasks": bg_ids,
+            "transcriptPath": tp if os.path.isfile(tp) else None,
+        },
+    })
+
+running_parents = {agy_parents[s["externalId"]] for s in agy_sessions if s["status"] == "running" and s["externalId"] in agy_parents}
+for s in agy_sessions:
+    if s["externalId"] in running_parents and s["status"] != "running":
+        s["status"] = "running"
+        s["preview"] = "子代理执行中 | " + s["preview"]
+sessions.extend(agy_sessions)
+
+# 5. Claude Code sessions (~/.claude/projects/**/*.jsonl)
+claude_projects = os.path.join(HOME, ".claude", "projects")
+claude_files = []
+if os.path.isdir(claude_projects):
+    for root, dirs, files in os.walk(claude_projects):
+        depth = root[len(claude_projects):].count(os.sep)
+        if depth > 2:
+            dirs[:] = []
+            continue
+        for fn in files:
+            if not fn.endswith(".jsonl") or fn.startswith("agent-"):
+                continue
+            fp = os.path.join(root, fn)
+            try:
+                st_obj = os.stat(fp)
+                if st_obj.st_mtime >= cutoff_36h and st_obj.st_size > 100:
+                    claude_files.append((fp, st_obj.st_mtime))
+            except Exception:
+                pass
+
+claude_files.sort(key=lambda x: x[1], reverse=True)
+for fp, mt in claude_files[:35]:
+    ext_id = os.path.splitext(os.path.basename(fp))[0]
+    head = read_head_lines(fp, 24, 32000)
+    tail = read_tail_lines(fp, 80, 140000)
+    title = None
+    cwd = git_branch = model = last_reply = last_reply_raw = last_role = None
+    active_tools = []
+    asked_q = False
+    ended_final = False
+    tokens = 0
+    steps = 0
+
+    def extract_text_and_tools(msg):
+        content = msg.get("content") if isinstance(msg, dict) else None
+        texts, tools = [], []
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            for b in content:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get("type")
+                if bt == "text" and b.get("text"):
+                    texts.append(str(b["text"]))
+                elif bt == "tool_use" and b.get("name"):
+                    tools.append(str(b["name"]))
+        return "\n".join(texts).strip(), tools
+
+    for ln in head:
+        if not ln.startswith("{"):
+            continue
+        try:
+            o = json.loads(ln)
+        except Exception:
+            continue
+        if not cwd and o.get("cwd"):
+            cwd = str(o["cwd"])
+        if not git_branch and o.get("gitBranch"):
+            git_branch = str(o["gitBranch"])
+        if o.get("type") == "summary" and o.get("summary") and not title:
+            title = clean_text(o["summary"], 110)
+        if o.get("type") == "user" and not title and not o.get("isMeta"):
+            txt, _ = extract_text_and_tools(o.get("message") or {})
+            if txt.lstrip().startswith(("<command-name>", "<local-command", "<system-reminder>")):
+                continue
+            cleaned = clean_text(txt, 110)
+            cleaned = re.sub(r"^\[本条是话题内的回复[^\]]*\]\s*", "", cleaned).strip()
+            if cleaned and not cleaned.startswith("tool_result"):
+                title = cleaned
+
+    for ln in tail:
+        if not ln.startswith("{"):
+            continue
+        try:
+            o = json.loads(ln)
+        except Exception:
+            continue
+        if o.get("cwd"):
+            cwd = str(o["cwd"])
+        if o.get("gitBranch"):
+            git_branch = str(o["gitBranch"])
+        ot = o.get("type")
+        if ot == "summary" and o.get("summary"):
+            title = clean_text(o["summary"], 110)
+        elif ot == "user":
+            steps += 1
+            last_role = "user"
+            ended_final = False
+        elif ot == "assistant":
+            steps += 1
+            last_role = "assistant"
+            msg = o.get("message") or {}
+            if msg.get("model"):
+                model = str(msg["model"])
+            u = msg.get("usage") or {}
+            tokens += int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+            txt, tools = extract_text_and_tools(msg)
+            if txt and txt not in ("BOTMUX_NOTHING_TO_SEND", "NO_REPLY"):
+                last_reply_raw = txt
+                last_reply = clean_text(txt, 280)
+            if tools:
+                active_tools = tools
+                asked_q = "AskUserQuestion" in tools
+                ended_final = False
+            else:
+                active_tools = []
+                asked_q = False
+                if txt:
+                    ended_final = True
+
+    age_sec = NOW - mt
+    age_min = age_sec / 60.0
+    status = "idle"
+    if asked_q and age_min <= 720:
+        status = "waiting_input"
+    elif (not ended_final) and ((active_tools and age_sec <= 120) or (last_role == "user" and age_sec <= 120) or age_sec <= 25):
+        status = "running"
+    elif age_min <= 1440:
+        if last_reply_raw and age_min <= 360 and asks_for_input(last_reply_raw):
+            status = "waiting_input"
+        elif last_reply or steps >= 2:
+            status = "completed"
+
+    sessions.append({
+        "runtime": "claude",
+        "externalId": ext_id,
+        "title": title or (os.path.basename(cwd) if cwd else ext_id[:12]),
+        "preview": (f"正在调用 {', '.join(active_tools[:3])}" if status == "running" and active_tools else (last_reply or "")),
+        "workspacePath": cwd,
+        "status": status,
+        "model": model or "Claude Code",
+        "gitBranch": git_branch,
+        "stepCount": steps,
+        "tokensUsed": tokens,
+        "lastActivityAt": iso(mt),
+        "lastUserInputAt": None,
+        "sourceMeta": {
+            "lastReply": last_reply,
+            "activeTools": active_tools,
+            "transcriptPath": fp,
+            "transcriptFormat": "claude_jsonl",
+        },
+    })
+
+# 6. Codex sessions (strictly read-only SQLite)
+codex_dbs = sorted(glob.glob(os.path.join(HOME, ".codex", "state_*.sqlite")), reverse=True)
+if codex_dbs:
+    c_conn = open_ro_sqlite(codex_dbs[0])
+    if c_conn:
+        try:
+            cols = {r[1] for r in c_conn.execute("PRAGMA table_info(threads)")}
+            sel = [c for c in ("id", "title", "preview", "first_user_message", "cwd", "model", "git_branch", "tokens_used", "updated_at", "archived") if c in cols]
+            if "id" in sel and "updated_at" in sel:
+                q = f"SELECT {', '.join(sel)} FROM threads ORDER BY updated_at DESC LIMIT 40"
+                for r in c_conn.execute(q):
+                    d = dict(r)
+                    if d.get("archived") == 1:
+                        continue
+                    raw_u = d.get("updated_at")
+                    uts = float(raw_u) / (1000.0 if isinstance(raw_u, (int, float)) and raw_u > 1e12 else 1.0) if isinstance(raw_u, (int, float)) else (parse_iso_ts(raw_u) or 0)
+                    if uts < cutoff_36h:
+                        continue
+                    age_min = (NOW - uts) / 60.0
+                    st = "running" if age_min <= 1.0 else ("completed" if age_min <= 1440 else "idle")
+                    t_str = clean_text(d.get("title") or d.get("first_user_message") or d.get("preview") or d["id"], 120) or str(d["id"])
+                    p_str = clean_text(d.get("preview") or d.get("first_user_message") or "", 260)
+                    sessions.append({
+                        "runtime": "codex",
+                        "externalId": str(d["id"]),
+                        "title": t_str,
+                        "preview": p_str,
+                        "workspacePath": d.get("cwd"),
+                        "status": st,
+                        "model": d.get("model") or "Codex",
+                        "gitBranch": d.get("git_branch"),
+                        "stepCount": 2,
+                        "tokensUsed": int(d.get("tokens_used") or 0),
+                        "lastActivityAt": iso(uts),
+                        "lastUserInputAt": None,
+                        "sourceMeta": {"readOnly": True},
+                    })
+        except Exception:
+            pass
+        finally:
+            c_conn.close()
+
+# 7. Botmux status & sessions (supports both 7-col and 8-col output)
+botmux_bin = os.path.join(HOME, ".botmux", "bin", "botmux")
+botmux_info = {"installed": os.path.isfile(botmux_bin), "wsConnected": False, "online": False, "version": None, "wrappers": 0, "summary": ""}
+botmux_usage = {}
+usage_dir = os.path.join(HOME, ".botmux", "usage")
+if os.path.isdir(usage_dir):
+    for uf in sorted(glob.glob(os.path.join(usage_dir, "*.jsonl")))[-3:]:
+        try:
+            with open(uf, "r", encoding="utf-8", errors="replace") as f:
+                for ln in f:
+                    if not ln.startswith("{"):
+                        continue
+                    try:
+                        o = json.loads(ln)
+                    except Exception:
+                        continue
+                    sid = o.get("sessionId")
+                    ts = parse_iso_ts(o.get("ts"))
+                    if not sid or not ts:
+                        continue
+                    tok = int(o.get("inputTokens") or 0) + int(o.get("outputTokens") or 0) + int(o.get("cacheReadTokens") or 0)
+                    prev = botmux_usage.get(sid)
+                    if not prev or ts >= prev["ts"]:
+                        botmux_usage[sid] = {
+                            "ts": ts,
+                            "tokens": (prev["tokens"] if prev else 0) + tok,
+                            "model": o.get("model") or (prev["model"] if prev else None),
+                            "title": o.get("title") or (prev["title"] if prev else None),
+                            "cliSessionId": o.get("cliSessionId") or (prev["cliSessionId"] if prev else None),
+                        }
+                    else:
+                        prev["tokens"] += tok
+        except Exception:
+            pass
+
+if botmux_info["installed"]:
+    ok_s, st_out = run_cmd([botmux_bin, "status"], timeout=3.5)
+    if ok_s:
+        botmux_info["wsConnected"] = bool(re.search(r"connected", st_out, re.I))
+        botmux_info["online"] = bool(re.search(r"(在线|online)", st_out, re.I))
+        vm = re.search(r"\b(\d+\.\d+\.\d+)\b", st_out)
+        if vm:
+            botmux_info["version"] = vm.group(1)
+    ok_l, ls_out = run_cmd([botmux_bin, "list", "--plain"], timeout=3.5)
+    if ok_l:
+        for ln in ls_out.splitlines():
+            if "│" not in ln:
+                continue
+            cols = [c.strip() for c in ln.split("│")]
+            if len(cols) < 7 or cols[0] in ("", "id"):
+                continue
+            if len(cols) >= 8:
+                ext_id, bot_label, title, wdir, pid_s, uptime_s, st_s, target = cols[:8]
+            else:
+                ext_id, title, wdir, pid_s, uptime_s, st_s, target = cols[:7]
+                bot_label = "bot"
+            wrapper_online = bool(re.match(r"^online$", st_s, re.I))
+            if wrapper_online:
+                botmux_info["wrappers"] += 1
+            u = botmux_usage.get(ext_id)
+            age_min = (NOW - u["ts"]) / 60.0 if u else 1e9
+            if not wrapper_online and age_min > 1440:
+                continue
+            st = "running" if (wrapper_online and age_min <= 1.0) else ("completed" if age_min <= 1440 else "idle")
+            sessions.append({
+                "runtime": "botmux",
+                "externalId": ext_id,
+                "title": clean_text((u["title"] if u and u.get("title") else title) or ext_id, 120),
+                "preview": f"[{st_s}] {target} | uptime {uptime_s}",
+                "workspacePath": wdir if wdir and not wdir.endswith("…") else None,
+                "status": st,
+                "model": (u["model"] if u and u.get("model") else f"botmux:{bot_label}"),
+                "gitBranch": None,
+                "stepCount": 1,
+                "tokensUsed": u["tokens"] if u else 0,
+                "lastActivityAt": iso(u["ts"]) if u else iso(NOW - 3600 * 12),
+                "lastUserInputAt": None,
+                "sourceMeta": {
+                    "bot": bot_label,
+                    "target": target,
+                    "wrapperStatus": st_s,
+                    "cliSessionId": u["cliSessionId"] if u else None,
+                },
+            })
+
+# 8. Summarize runtimes
+def count_running(rt_id):
+    return sum(1 for s in sessions if s["runtime"] == rt_id and s["status"] == "running")
+
+runtimes = []
+for rt_id, label, pred, check_dir in [
+    ("agy", "Antigravity (AGY)", lambda p: p["comm"] == "agy" or "/bin/agy" in p["args"], agy_root),
+    ("claude", "Claude Code", lambda p: p["comm"] == "claude" or re.search(r"(^|/|\s)claude(\s|$)", p["args"]) is not None, claude_projects),
+    ("codex", "Codex CLI", lambda p: p["comm"] == "codex" or "/codex" in p["args"], os.path.join(HOME, ".codex")),
+]:
+    cnt, cpu, mem = summarize_rt_procs(pred)
+    active = count_running(rt_id)
+    if cnt > 0 or os.path.isdir(check_dir):
+        health = "busy" if active > 0 else ("healthy" if cnt > 0 else "unknown")
+        runtimes.append({
+            "id": rt_id,
+            "name": label,
+            "health": health,
+            "processCount": cnt,
+            "cpuPercent": cpu,
+            "memoryMb": mem,
+            "activeSessions": active,
+            "version": None,
+            "summary": f"{cnt} 进程" + (f" | {active} 活跃会话" if active > 0 else ""),
+        })
+
+if botmux_info["installed"]:
+    cnt, cpu, mem = summarize_rt_procs(lambda p: "botmux" in p["comm"] or ".botmux/bin/botmux" in p["args"])
+    active = count_running("botmux")
+    if botmux_info["online"]:
+        health = "busy" if active > 0 else ("healthy" if botmux_info["wsConnected"] else "degraded")
+    else:
+        health = "down"
+    runtimes.append({
+        "id": "botmux",
+        "name": "Botmux Gateway",
+        "health": health,
+        "processCount": cnt,
+        "cpuPercent": cpu,
+        "memoryMb": mem,
+        "activeSessions": active,
+        "version": botmux_info["version"],
+        "summary": f"{'WS 已连接' if botmux_info['wsConnected'] else 'WS 异常'} | {botmux_info['wrappers']} 个常驻会话壳" if botmux_info["online"] else "Botmux 守护进程离线",
+    })
+
+orcad_cnt, orcad_cpu, orcad_mem = summarize_rt_procs(lambda p: "orcad" in p["args"] or "orca serve" in p["args"])
+if orcad_cnt > 0:
+    runtimes.append({
+        "id": "orca",
+        "name": "Orca Remote Daemon",
+        "health": "healthy",
+        "processCount": orcad_cnt,
+        "cpuPercent": orcad_cpu,
+        "memoryMb": orcad_mem,
+        "activeSessions": 0,
+        "version": None,
+        "summary": f"orcad 在线 ({orcad_cnt} 进程)",
+    })
+
+print(json.dumps({
+    "ok": True,
+    "hostname": socket.gethostname(),
+    "os": f"{platform.system()} {platform.release()}",
+    "arch": platform.machine(),
+    "uptimeSec": uptime_sec,
+    "cpuCores": os.cpu_count(),
+    "load1m": load1,
+    "load5m": load5,
+    "load15m": load15,
+    "memTotalMb": mem_total_mb,
+    "memUsedMb": mem_used_mb,
+    "memUsagePercent": mem_pct,
+    "gpus": gpus,
+    "computeProcesses": compute_procs,
+    "runtimes": runtimes,
+    "sessions": sessions,
+}, ensure_ascii=False))
+`;
+
+/**
+ * Tiny read-only Python tail reader for on-demand remote session drawer inspection.
+ * Validates the path stays inside remote $HOME.
+ */
+const REMOTE_TRANSCRIPT_TAIL_PY = String.raw`
+import html, json, os, re, sys
+from datetime import datetime
+
+req = json.loads(sys.stdin.read() or "{}")
+raw_path = str(req.get("path") or "")
+fmt = str(req.get("format") or "agy")
+home = os.path.realpath(os.path.expanduser("~"))
+target = os.path.realpath(raw_path) if raw_path else ""
+if not target or not (target == home or target.startswith(home + os.sep)) or not os.path.isfile(target):
+    print(json.dumps({"lines": []}))
+    sys.exit(0)
+
+def clean(s, n=320):
+    t = html.unescape(str(s or ""))
+    t = re.sub(r"<botmux_routing>[\s\S]*?</botmux_routing>", "", t, flags=re.I)
+    t = re.sub(r"\x60\x60\x60[\s\S]*?\x60\x60\x60", " [code] ", t)
+    t = re.sub(r"</?[a-z_]+>", " ", t, flags=re.I)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:n]
+
+def fmt_ts(val):
+    if not val:
+        return ""
+    try:
+        s = str(val).replace("Z", "+00:00")
+        return datetime.fromisoformat(s).strftime("%H:%M:%S")
+    except Exception:
+        return ""
+
+size = os.path.getsize(target)
+with open(target, "rb") as f:
+    if size > 150000:
+        f.seek(size - 150000)
+        f.readline()
+    raw_lines = f.read().decode("utf-8", errors="replace").splitlines()[-70:]
+
+out = []
+for ln in raw_lines:
+    if not ln.startswith("{"):
+        continue
+    try:
+        o = json.loads(ln)
+    except Exception:
+        continue
+    if fmt == "claude_jsonl":
+        ot = o.get("type")
+        ts = fmt_ts(o.get("timestamp"))
+        msg = o.get("message") or {}
+        content = msg.get("content")
+        texts, tools = [], []
+        if isinstance(content, str):
+            texts.append(content)
+        elif isinstance(content, list):
+            for b in content:
+                if isinstance(b, dict):
+                    if b.get("type") == "text" and b.get("text"):
+                        texts.append(str(b["text"]))
+                    elif b.get("type") == "tool_use" and b.get("name"):
+                        tools.append(str(b["name"]))
+        joined = clean("\n".join(texts), 340)
+        if ot == "user" and joined:
+            out.append(f"[{ts} 你] {joined}")
+        elif ot == "assistant":
+            if joined:
+                out.append(f"[{ts} 助手] {joined}")
+            elif tools:
+                out.append(f"[{ts} 工具] {', '.join(tools[:4])}")
+    else:
+        t = o.get("type")
+        ts = fmt_ts(o.get("created_at") or o.get("timestamp"))
+        if t == "USER_INPUT" or o.get("source") == "USER" or o.get("role") == "user":
+            txt = clean(o.get("content") or o.get("text"), 280)
+            if txt:
+                out.append(f"[{ts} 你] {txt}")
+        elif t == "PLANNER_RESPONSE":
+            txt = clean(o.get("content") or o.get("text"), 360)
+            calls = [str(c.get("name") or (c.get("function") or {}).get("name") or "") for c in (o.get("tool_calls") or []) if isinstance(c, dict)]
+            calls = [x for x in calls if x]
+            if txt and txt not in ("BOTMUX_NOTHING_TO_SEND", "NO_REPLY"):
+                out.append(f"[{ts} 助手] {txt}")
+            elif calls:
+                out.append(f"[{ts} 工具] {', '.join(calls[:4])}")
+
+print(json.dumps({"lines": out[-16:]}, ensure_ascii=False))
+`;
+
+interface ProbePayload {
+  ok: boolean;
+  hostname?: string | null;
+  os?: string | null;
+  arch?: string | null;
+  uptimeSec?: number | null;
+  cpuCores?: number | null;
+  load1m?: number | null;
+  load5m?: number | null;
+  load15m?: number | null;
+  memTotalMb?: number | null;
+  memUsedMb?: number | null;
+  memUsagePercent?: number | null;
+  gpus?: RemoteGpuMetric[];
+  computeProcesses?: RemoteComputeProcess[];
+  runtimes?: RemoteRuntimeInfo[];
+  sessions?: Array<{
+    runtime: RuntimeKind;
+    externalId: string;
+    title: string;
+    preview: string;
+    workspacePath: string | null;
+    status: SessionStatus;
+    model: string | null;
+    gitBranch: string | null;
+    stepCount: number;
+    tokensUsed: number;
+    lastActivityAt: string;
+    lastUserInputAt: string | null;
+    sourceMeta?: Record<string, unknown>;
+  }>;
+}
+
+interface GpuTracker {
+  highPolls: number;
+  lowPolls: number;
+  peakMemMb: number;
+  alertedIdle: boolean;
+}
+
+export class RemoteHostService {
+  private readonly homeDir: string;
+  private readonly configPath: string;
+  private readonly muxDir: string;
+  private readonly snapshots = new Map<string, RemoteHostSnapshot>();
+  private readonly nextPollAtMs = new Map<string, number>();
+  private readonly inflight = new Set<string>();
+  private readonly gpuTrackers = new Map<string, GpuTracker>();
+  private baselineSeeded = false;
+  private onSessionsUpdated?: (sessions: AgentSession[]) => Promise<void> | void;
+
+  constructor(
+    private readonly deps: {
+      db: AppDatabase;
+      sessionService: SessionService;
+      notifier: NotificationService;
+    },
+    options: { homeDir?: string; onSessionsUpdated?: (sessions: AgentSession[]) => Promise<void> | void } = {}
+  ) {
+    this.homeDir = options.homeDir ?? os.homedir();
+    this.configPath = path.join(this.homeDir, '.agenthub-pro', 'remote-hosts.json');
+    this.muxDir = path.join(this.homeDir, '.agenthub-pro', 'ssh-mux');
+    this.onSessionsUpdated = options.onSessionsUpdated;
+    this.hydrateSnapshotsFromConfig();
+  }
+
+  setOnSessionsUpdated(cb: (sessions: AgentSession[]) => Promise<void> | void): void {
+    this.onSessionsUpdated = cb;
+  }
+
+  private ensureMuxDir(): void {
+    if (!fs.existsSync(this.muxDir)) {
+      fs.mkdirSync(this.muxDir, { recursive: true, mode: 0o700 });
+    }
+  }
+
+  listConfigs(): RemoteHostConfig[] {
+    if (!fs.existsSync(this.configPath)) return [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.configPath, 'utf8')) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      const out: RemoteHostConfig[] = [];
+      for (const raw of parsed) {
+        if (!raw || typeof raw !== 'object') continue;
+        const r = raw as Partial<RemoteHostConfig>;
+        const id = typeof r.id === 'string' && r.id.trim() ? slugifyHostId(r.id) : '';
+        const label = typeof r.label === 'string' && r.label.trim() ? r.label.trim() : id;
+        const sshHost = typeof r.sshHost === 'string' ? r.sshHost.trim() : '';
+        const orcaEnvironment =
+          typeof r.orcaEnvironment === 'string' && r.orcaEnvironment.trim()
+            ? r.orcaEnvironment.trim()
+            : undefined;
+        if (!id || (!sshHost && !orcaEnvironment)) continue;
+        const mode: RemoteHostMode =
+          r.mode === 'ssh' || r.mode === 'orca' || r.mode === 'auto' ? r.mode : 'auto';
+        out.push({
+          id,
+          label,
+          mode,
+          sshHost,
+          orcaEnvironment,
+          enabled: r.enabled !== false,
+          pollIntervalSec: Math.max(15, Math.min(600, Number(r.pollIntervalSec ?? 30) || 30)),
+          watchGpu: r.watchGpu !== false,
+          alertOnGpuDrop: r.alertOnGpuDrop === true,
+          tags: Array.isArray(r.tags) ? r.tags.filter((t): t is string => typeof t === 'string') : [],
+          createdAt: typeof r.createdAt === 'string' ? r.createdAt : new Date().toISOString(),
+          updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt : new Date().toISOString(),
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  private saveConfigs(configs: RemoteHostConfig[]): void {
+    const dir = path.dirname(this.configPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    fs.writeFileSync(this.configPath, `${JSON.stringify(configs, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+  }
+
+  private createEmptySnapshot(config: RemoteHostConfig): RemoteHostSnapshot {
+    return {
+      config,
+      status: config.enabled ? 'unknown' : 'disabled',
+      channelUsed: null,
+      latencyMs: null,
+      hostname: null,
+      os: null,
+      arch: null,
+      uptimeSec: null,
+      cpuCores: null,
+      load1m: null,
+      load5m: null,
+      load15m: null,
+      memTotalMb: null,
+      memUsedMb: null,
+      memUsagePercent: null,
+      gpus: [],
+      computeProcesses: [],
+      runtimes: [],
+      sessionsTotal: 0,
+      runningSessions: 0,
+      waitingSessions: 0,
+      consecutiveFailures: 0,
+      lastError: null,
+      lastCheckedAt: null,
+      lastOnlineAt: null,
+    };
+  }
+
+  private hydrateSnapshotsFromConfig(): void {
+    const configs = this.listConfigs();
+    const validIds = new Set(configs.map((c) => c.id));
+    for (const key of Array.from(this.snapshots.keys())) {
+      if (!validIds.has(key)) this.snapshots.delete(key);
+    }
+    for (const cfg of configs) {
+      const existing = this.snapshots.get(cfg.id);
+      if (existing) {
+        existing.config = cfg;
+        if (!cfg.enabled) existing.status = 'disabled';
+      } else {
+        this.snapshots.set(cfg.id, this.createEmptySnapshot(cfg));
+      }
+    }
+  }
+
+  listSnapshots(): RemoteHostSnapshot[] {
+    this.hydrateSnapshotsFromConfig();
+    return Array.from(this.snapshots.values());
+  }
+
+  getSnapshot(id: string): RemoteHostSnapshot | null {
+    this.hydrateSnapshotsFromConfig();
+    return this.snapshots.get(id) ?? null;
+  }
+
+  upsertConfig(input: {
+    id?: string;
+    label: string;
+    mode?: RemoteHostMode;
+    sshHost?: string;
+    orcaEnvironment?: string;
+    enabled?: boolean;
+    pollIntervalSec?: number;
+    watchGpu?: boolean;
+    alertOnGpuDrop?: boolean;
+    tags?: string[];
+  }): RemoteHostConfig {
+    const label = String(input.label ?? '').trim();
+    const sshHost = String(input.sshHost ?? '').trim();
+    const orcaEnvironment = input.orcaEnvironment?.trim() || undefined;
+    const mode: RemoteHostMode =
+      input.mode === 'ssh' || input.mode === 'orca' || input.mode === 'auto' ? input.mode : 'auto';
+
+    if (!label) throw new Error('label is required');
+    if (mode === 'ssh' && !sshHost) throw new Error('sshHost is required for ssh mode');
+    if (mode === 'orca' && !orcaEnvironment) {
+      throw new Error('orcaEnvironment is required for orca mode');
+    }
+    if (!sshHost && !orcaEnvironment) {
+      throw new Error('请至少填写 SSH 主机别名或 Orca Environment 名称');
+    }
+    if (sshHost && !isValidRemoteTarget(sshHost, 'ssh')) {
+      throw new Error(`非法的 sshHost 格式: ${sshHost}`);
+    }
+    if (orcaEnvironment && !isValidRemoteTarget(orcaEnvironment, 'orca')) {
+      throw new Error(`非法的 orcaEnvironment 格式: ${orcaEnvironment}`);
+    }
+
+    const configs = this.listConfigs();
+    const id = input.id?.trim() ? slugifyHostId(input.id) : slugifyHostId(sshHost || orcaEnvironment || label);
+    const now = new Date().toISOString();
+    const idx = configs.findIndex((c) => c.id === id);
+    const prev = idx >= 0 ? configs[idx] : null;
+
+    const next: RemoteHostConfig = {
+      id,
+      label,
+      mode,
+      sshHost,
+      orcaEnvironment,
+      enabled: input.enabled ?? prev?.enabled ?? true,
+      pollIntervalSec: Math.max(
+        15,
+        Math.min(600, Number(input.pollIntervalSec ?? prev?.pollIntervalSec ?? 30) || 30)
+      ),
+      watchGpu: input.watchGpu ?? prev?.watchGpu ?? true,
+      alertOnGpuDrop: input.alertOnGpuDrop ?? prev?.alertOnGpuDrop ?? false,
+      tags: input.tags ?? prev?.tags ?? [],
+      createdAt: prev?.createdAt ?? now,
+      updatedAt: now,
+    };
+
+    if (idx >= 0) {
+      configs[idx] = next;
+    } else {
+      configs.push(next);
+    }
+    this.saveConfigs(configs);
+    this.hydrateSnapshotsFromConfig();
+    if (!next.enabled) {
+      this.deps.sessionService.demoteRemoteHostSessions(next.id);
+    } else {
+      this.nextPollAtMs.set(next.id, 0);
+    }
+    this.deps.notifier.emitEvent('inbox_updated', { source: 'remote_host_config', hostId: id });
+    return next;
+  }
+
+  deleteConfig(id: string): boolean {
+    const configs = this.listConfigs();
+    const filtered = configs.filter((c) => c.id !== id);
+    if (filtered.length === configs.length) return false;
+    this.saveConfigs(filtered);
+    this.snapshots.delete(id);
+    this.nextPollAtMs.delete(id);
+    this.gpuTrackers.delete(id);
+    this.deps.sessionService.removeRemoteHostSessions(id);
+    this.deps.notifier.emitEvent('inbox_updated', { source: 'remote_host_deleted', hostId: id });
+    return true;
+  }
+
+  /**
+   * Build compact host pills for Focus Inbox (Local Mac + enabled remote hosts).
+   */
+  getInboxHostPills(allSessions: AgentSession[]): InboxHostPill[] {
+    const localRunning = allSessions.filter(
+      (s) => (!s.hostId || s.hostId === 'local') && s.status === 'running'
+    ).length;
+    const localWaiting = allSessions.filter(
+      (s) => (!s.hostId || s.hostId === 'local') && s.status === 'waiting_input'
+    ).length;
+
+    const pills: InboxHostPill[] = [
+      {
+        id: 'local',
+        label: 'Mac 本机',
+        isLocal: true,
+        status: 'online',
+        channelUsed: 'local',
+        runningSessions: localRunning,
+        waitingSessions: localWaiting,
+        gpuSummary: null,
+        maxGpuUtil: null,
+        memUsagePercent: null,
+        load1m: null,
+        lastCheckedAt: new Date().toISOString(),
+      },
+    ];
+
+    for (const snap of this.listSnapshots()) {
+      if (!snap.config.enabled) continue;
+      const hostSessions = allSessions.filter((s) => s.hostId === snap.config.id);
+      const running = hostSessions.filter((s) => s.status === 'running').length;
+      const waiting = hostSessions.filter((s) => s.status === 'waiting_input').length;
+
+      let gpuSummary: string | null = null;
+      let maxGpuUtil: number | null = null;
+      if (snap.config.watchGpu && snap.gpus.length > 0) {
+        maxGpuUtil = Math.round(Math.max(...snap.gpus.map((g) => g.utilPercent)));
+        const shortModel = snap.gpus[0].name
+          .replace(/^NVIDIA\s+/i, '')
+          .replace(/\s+\d+GB.*$/i, '')
+          .replace(/\s+HBM\d.*$/i, '')
+          .trim();
+        gpuSummary =
+          snap.gpus.length > 1
+            ? `${snap.gpus.length}x${shortModel} ${maxGpuUtil}%`
+            : `${shortModel} ${maxGpuUtil}%`;
+      }
+
+      pills.push({
+        id: snap.config.id,
+        label: snap.config.label,
+        isLocal: false,
+        status: snap.status,
+        channelUsed: snap.channelUsed,
+        runningSessions: running,
+        waitingSessions: waiting,
+        gpuSummary,
+        maxGpuUtil,
+        memUsagePercent: snap.memUsagePercent,
+        load1m: snap.load1m,
+        lastCheckedAt: snap.lastCheckedAt,
+      });
+    }
+
+    return pills;
+  }
+
+  private buildSshArgs(sshHost: string, remoteCmd: string[]): string[] {
+    this.ensureMuxDir();
+    return [
+      '-T',
+      '-o',
+      'BatchMode=yes',
+      '-o',
+      'ConnectTimeout=6',
+      '-o',
+      'ServerAliveInterval=15',
+      '-o',
+      'ServerAliveCountMax=3',
+      '-o',
+      'ControlMaster=auto',
+      '-o',
+      'ControlPersist=300',
+      '-o',
+      `ControlPath=${path.join(this.muxDir, '%C')}`,
+      '--',
+      sshHost,
+      ...remoteCmd,
+    ];
+  }
+
+  private async probeViaSsh(
+    sshHost: string
+  ): Promise<{ ok: true; data: ProbePayload; latencyMs: number } | { ok: false; error: string }> {
+    if (!isValidRemoteTarget(sshHost, 'ssh')) {
+      return { ok: false, error: `非法 SSH 目标: ${sshHost}` };
+    }
+    const t0 = Date.now();
+    const res = await runCommandWithStdin(
+      'ssh',
+      this.buildSshArgs(sshHost, ['python3', '-']),
+      REMOTE_PROBE_PY,
+      16_000
+    );
+    const latencyMs = Date.now() - t0;
+    if (!res.ok) {
+      const msg = res.timedOut
+        ? `SSH 探测超时 (${Math.round(latencyMs / 1000)}s)`
+        : res.stderr.trim().split('\n').slice(-2).join(' | ') || `SSH exit=${res.code}`;
+      return { ok: false, error: msg.slice(0, 220) };
+    }
+    const trimmed = res.stdout.trim();
+    const jsonStart = trimmed.lastIndexOf('{"ok":');
+    const jsonSlice = jsonStart >= 0 ? trimmed.slice(jsonStart) : trimmed;
+    try {
+      const data = JSON.parse(jsonSlice) as ProbePayload;
+      if (!data.ok) return { ok: false, error: '远端探针返回 ok=false' };
+      return { ok: true, data, latencyMs };
+    } catch (err) {
+      return {
+        ok: false,
+        error: `探针 JSON 解析失败: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  private async probeViaOrca(
+    envName: string
+  ): Promise<{ ok: true; data: ProbePayload; latencyMs: number } | { ok: false; error: string }> {
+    if (!isValidRemoteTarget(envName, 'orca')) {
+      return { ok: false, error: `非法 Orca Environment: ${envName}` };
+    }
+    const orcaBin = resolveOrcaBin();
+    const t0 = Date.now();
+    const [psRes, memRes] = await Promise.all([
+      runExecFile(orcaBin, ['worktree', 'ps', '--environment', envName, '--json'], { timeoutMs: 12_000 }),
+      runExecFile(orcaBin, ['diagnostics', 'memory', '--environment', envName, '--json'], {
+        timeoutMs: 12_000,
+      }),
+    ]);
+    const latencyMs = Date.now() - t0;
+    if (!psRes.ok) {
+      return {
+        ok: false,
+        error: (psRes.stderr || 'Orca 远端环境不可达').trim().slice(0, 220),
+      };
+    }
+
+    try {
+      const psJson = JSON.parse(psRes.stdout) as {
+        ok?: boolean;
+        result?: {
+          worktrees?: Array<{
+            repo?: string;
+            path?: string;
+            branch?: string;
+            displayName?: string;
+            terminalPlatform?: string;
+            lastOutputAt?: number;
+            preview?: string;
+            agents?: Array<{
+              address?: string;
+              agentType?: string;
+              state?: string;
+              title?: string | null;
+              taskTitle?: string | null;
+              conversationName?: string | null;
+              lastAssistantMessage?: string | null;
+              updatedAt?: number;
+              programStatus?: { state?: string };
+            }>;
+          }>;
+        };
+      };
+      if (!psJson.ok) return { ok: false, error: 'Orca worktree ps 返回失败' };
+
+      const sessions: NonNullable<ProbePayload['sessions']> = [];
+      let platformOs = 'linux';
+      const nowMs = Date.now();
+      for (const wt of psJson.result?.worktrees ?? []) {
+        if (wt.terminalPlatform) platformOs = wt.terminalPlatform;
+        const branch = wt.branch ? wt.branch.replace(/^refs\/heads\//, '') : null;
+        for (const a of wt.agents ?? []) {
+          const rawType = String(a.agentType ?? '').toLowerCase();
+          const rt: RuntimeKind =
+            rawType === 'antigravity'
+              ? 'agy'
+              : rawType === 'claude'
+                ? 'claude'
+                : rawType === 'codex'
+                  ? 'codex'
+                  : 'orca';
+          const rawState = String(a.state ?? a.programStatus?.state ?? '').toLowerCase();
+          const tsMs = Number(a.updatedAt || wt.lastOutputAt || nowMs);
+          const ageMin = (nowMs - tsMs) / 60_000;
+          let status: SessionStatus = 'idle';
+          if (rawState === 'running' || rawState === 'working' || rawState === 'busy') {
+            status = 'running';
+          } else if (rawState === 'waiting' || rawState === 'needs_input' || rawState === 'approval') {
+            status = 'waiting_input';
+          } else if (rawState === 'error' || rawState === 'failed') {
+            status = 'errored';
+          } else if (ageMin <= 1440) {
+            status = 'completed';
+          }
+          const extId = a.address || `${wt.displayName || 'wt'}-${rawType}`;
+          sessions.push({
+            runtime: rt,
+            externalId: extId,
+            title:
+              a.taskTitle ||
+              a.conversationName ||
+              a.title ||
+              `${wt.displayName || wt.repo || envName} (${rawType || 'agent'})`,
+            preview: a.lastAssistantMessage || wt.preview || `Orca 远端终端 (${rawState || 'idle'})`,
+            workspacePath: wt.path ?? null,
+            status,
+            model: rawType || 'Orca',
+            gitBranch: branch,
+            stepCount: 1,
+            tokensUsed: 0,
+            lastActivityAt: new Date(tsMs).toISOString(),
+            lastUserInputAt: null,
+            sourceMeta: {
+              orcaEnvironment: envName,
+              orcaTerminalHandle: a.address ?? null,
+              channel: 'orca',
+            },
+          });
+        }
+      }
+
+      let cpuCores: number | null = null;
+      let load1m: number | null = null;
+      let memTotalMb: number | null = null;
+      let memUsedMb: number | null = null;
+      let memUsagePercent: number | null = null;
+      if (memRes.ok) {
+        try {
+          const mj = JSON.parse(memRes.stdout) as {
+            result?: {
+              host?: {
+                totalMemory?: number;
+                usedMemory?: number;
+                memoryUsagePercent?: number;
+                cpuCoreCount?: number;
+                loadAverage1m?: number;
+              };
+            };
+          };
+          const h = mj.result?.host;
+          if (h) {
+            cpuCores = h.cpuCoreCount ?? null;
+            load1m = typeof h.loadAverage1m === 'number' ? Math.round(h.loadAverage1m * 100) / 100 : null;
+            memTotalMb = h.totalMemory ? Math.round(h.totalMemory / 1_048_576) : null;
+            memUsedMb = h.usedMemory ? Math.round(h.usedMemory / 1_048_576) : null;
+            memUsagePercent =
+              typeof h.memoryUsagePercent === 'number'
+                ? Math.round(h.memoryUsagePercent * 10) / 10
+                : null;
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const activeByRt = new Map<RuntimeKind, number>();
+      for (const s of sessions) {
+        if (s.status === 'running') {
+          activeByRt.set(s.runtime, (activeByRt.get(s.runtime) ?? 0) + 1);
+        }
+      }
+
+      return {
+        ok: true,
+        latencyMs,
+        data: {
+          ok: true,
+          hostname: envName,
+          os: platformOs,
+          arch: null,
+          uptimeSec: null,
+          cpuCores,
+          load1m,
+          load5m: null,
+          load15m: null,
+          memTotalMb,
+          memUsedMb,
+          memUsagePercent,
+          gpus: [],
+          computeProcesses: [],
+          runtimes: [
+            {
+              id: 'orca',
+              name: 'Orca Remote Environment',
+              health: 'healthy',
+              processCount: sessions.length,
+              cpuPercent: 0,
+              memoryMb: 0,
+              activeSessions: Array.from(activeByRt.values()).reduce((a, b) => a + b, 0),
+              version: null,
+              summary: `Orca 通道在线 | ${(psJson.result?.worktrees ?? []).length} 个 worktree`,
+            },
+          ],
+          sessions,
+        },
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Orca 响应解析失败: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  async testConnection(input: {
+    mode?: RemoteHostMode;
+    sshHost?: string;
+    orcaEnvironment?: string;
+  }): Promise<{
+    ok: boolean;
+    channelUsed: 'ssh' | 'orca' | null;
+    latencyMs: number | null;
+    summary: string;
+    error?: string;
+  }> {
+    const mode = input.mode ?? 'auto';
+    if ((mode === 'ssh' || mode === 'auto') && input.sshHost?.trim()) {
+      const r = await this.probeViaSsh(input.sshHost.trim());
+      if (r.ok) {
+        const gpus = r.data.gpus?.length ?? 0;
+        const sess = r.data.sessions?.length ?? 0;
+        return {
+          ok: true,
+          channelUsed: 'ssh',
+          latencyMs: r.latencyMs,
+          summary: `SSH 连通成功 (${r.latencyMs}ms) | ${r.data.cpuCores ?? '?'} 核 | ${gpus} GPU | ${sess} 近 36h 会话`,
+        };
+      }
+      if (mode === 'ssh' || !input.orcaEnvironment?.trim()) {
+        return { ok: false, channelUsed: null, latencyMs: null, summary: 'SSH 连通失败', error: r.error };
+      }
+    }
+    if ((mode === 'orca' || mode === 'auto') && input.orcaEnvironment?.trim()) {
+      const r = await this.probeViaOrca(input.orcaEnvironment.trim());
+      if (r.ok) {
+        return {
+          ok: true,
+          channelUsed: 'orca',
+          latencyMs: r.latencyMs,
+          summary: `Orca 通道连通成功 (${r.latencyMs}ms) | ${(r.data.sessions ?? []).length} 个托管终端`,
+        };
+      }
+      return { ok: false, channelUsed: null, latencyMs: null, summary: 'Orca 连通失败', error: r.error };
+    }
+    return { ok: false, channelUsed: null, latencyMs: null, summary: '缺少连接参数', error: '请填写 sshHost 或 orcaEnvironment' };
+  }
+
+  async probeHost(
+    id: string,
+    options: { force?: boolean; silent?: boolean } = {}
+  ): Promise<RemoteHostSnapshot | null> {
+    this.hydrateSnapshotsFromConfig();
+    const snap = this.snapshots.get(id);
+    if (!snap) return null;
+    const cfg = snap.config;
+    if (!cfg.enabled && !options.force) {
+      snap.status = 'disabled';
+      return snap;
+    }
+    if (this.inflight.has(id)) return snap;
+    this.inflight.add(id);
+
+    const nowMs = Date.now();
+    const checkedAt = new Date(nowMs).toISOString();
+
+    try {
+      let result:
+        | { ok: true; data: ProbePayload; latencyMs: number; channel: 'ssh' | 'orca' }
+        | { ok: false; error: string } = { ok: false, error: '未配置可用采集通道' };
+
+      if ((cfg.mode === 'ssh' || cfg.mode === 'auto') && cfg.sshHost) {
+        const r = await this.probeViaSsh(cfg.sshHost);
+        if (r.ok) {
+          result = { ...r, channel: 'ssh' };
+        } else {
+          result = r;
+        }
+      }
+
+      if (!result.ok && (cfg.mode === 'orca' || cfg.mode === 'auto') && cfg.orcaEnvironment) {
+        const r = await this.probeViaOrca(cfg.orcaEnvironment);
+        if (r.ok) {
+          result = { ...r, channel: 'orca' };
+        } else if (cfg.mode === 'orca') {
+          result = r;
+        } else {
+          result = { ok: false, error: `SSH: ${result.error} | Orca: ${r.error}`.slice(0, 260) };
+        }
+      }
+
+      if (result.ok) {
+        const d = result.data;
+        const rawSessions = d.sessions ?? [];
+        const mappedSessions: AgentSession[] = rawSessions.map((s) => ({
+          id: `remote:${cfg.id}:${s.runtime}:${s.externalId}`,
+          runtime: s.runtime,
+          externalId: s.externalId,
+          title: s.title,
+          preview: s.preview,
+          workspacePath: s.workspacePath,
+          status: s.status,
+          model: s.model,
+          gitBranch: s.gitBranch,
+          stepCount: s.stepCount,
+          tokensUsed: s.tokensUsed,
+          lastActivityAt: s.lastActivityAt,
+          lastUserInputAt: s.lastUserInputAt,
+          linkedTaskId: null,
+          hostId: cfg.id,
+          hostLabel: cfg.label,
+          sourceMeta: {
+            ...(s.sourceMeta ?? {}),
+            hostId: cfg.id,
+            hostLabel: cfg.label,
+            sshHost: cfg.sshHost || null,
+            orcaEnvironment: cfg.orcaEnvironment || null,
+            channel: result.channel,
+            isRemote: true,
+          },
+        }));
+
+        const changed = this.deps.sessionService.upsertRemoteSessions(
+          cfg.id,
+          cfg.label,
+          mappedSessions
+        );
+
+        const hasDownRuntime = (d.runtimes ?? []).some((rt) => rt.health === 'down');
+        const nextSnap: RemoteHostSnapshot = {
+          config: cfg,
+          status: hasDownRuntime ? 'degraded' : 'online',
+          channelUsed: result.channel,
+          latencyMs: result.latencyMs,
+          hostname: d.hostname ?? null,
+          os: d.os ?? null,
+          arch: d.arch ?? null,
+          uptimeSec: d.uptimeSec ?? null,
+          cpuCores: d.cpuCores ?? null,
+          load1m: d.load1m ?? null,
+          load5m: d.load5m ?? null,
+          load15m: d.load15m ?? null,
+          memTotalMb: d.memTotalMb ?? null,
+          memUsedMb: d.memUsedMb ?? null,
+          memUsagePercent: d.memUsagePercent ?? null,
+          gpus: cfg.watchGpu ? (d.gpus ?? []) : [],
+          computeProcesses: d.computeProcesses ?? [],
+          runtimes: d.runtimes ?? [],
+          sessionsTotal: mappedSessions.length,
+          runningSessions: mappedSessions.filter((s) => s.status === 'running').length,
+          waitingSessions: mappedSessions.filter((s) => s.status === 'waiting_input').length,
+          consecutiveFailures: 0,
+          lastError: null,
+          lastCheckedAt: checkedAt,
+          lastOnlineAt: checkedAt,
+        };
+        this.snapshots.set(cfg.id, nextSnap);
+        this.nextPollAtMs.set(cfg.id, nowMs + cfg.pollIntervalSec * 1000);
+
+        if (changed) {
+          this.deps.notifier.emitEvent('inbox_updated', {
+            source: 'remote_probe',
+            hostId: cfg.id,
+          });
+        }
+        if (this.onSessionsUpdated && !options.silent) {
+          await this.onSessionsUpdated(this.deps.sessionService.list({ limit: 240 }));
+        }
+        if (cfg.alertOnGpuDrop && cfg.watchGpu && !options.silent && this.baselineSeeded) {
+          await this.checkGpuDropAlerts(cfg, nextSnap.gpus);
+        } else if (cfg.watchGpu) {
+          this.seedGpuTrackers(cfg.id, nextSnap.gpus);
+        }
+        return nextSnap;
+      }
+
+      // Failure path with exponential backoff (60s -> 120s -> 300s)
+      const failures = snap.consecutiveFailures + 1;
+      const backoffSec = failures === 1 ? 60 : failures === 2 ? 120 : 300;
+      const updatedSnap: RemoteHostSnapshot = {
+        ...snap,
+        config: cfg,
+        status: failures >= 2 ? 'offline' : 'degraded',
+        consecutiveFailures: failures,
+        lastError: result.error,
+        lastCheckedAt: checkedAt,
+      };
+      this.snapshots.set(cfg.id, updatedSnap);
+      this.nextPollAtMs.set(cfg.id, nowMs + backoffSec * 1000);
+
+      if (failures >= 2) {
+        this.deps.sessionService.demoteRemoteHostSessions(cfg.id);
+        this.deps.notifier.emitEvent('inbox_updated', {
+          source: 'remote_offline',
+          hostId: cfg.id,
+        });
+        const settings = this.deps.db.getSettings();
+        if (
+          this.baselineSeeded &&
+          !options.silent &&
+          !settings.killSwitch &&
+          settings.notifyOnDaemonDown
+        ) {
+          await this.deps.notifier.notify({
+            dedupKey: `remote_offline:${cfg.id}`,
+            priority: 'P1',
+            cardTemplate: 'orange',
+            title: `远端设备失联：${cfg.label}`,
+            body: `连续 ${failures} 次探测 **${cfg.label}** 失败，已自动退避至每 ${backoffSec}s 重试。\n**原因**：${result.error}`,
+            cardFields: [
+              { label: '设备', value: cfg.label },
+              { label: '模式', value: cfg.mode.toUpperCase() },
+            ],
+          });
+        }
+      }
+
+      return updatedSnap;
+    } finally {
+      this.inflight.delete(id);
+    }
+  }
+
+  private seedGpuTrackers(hostId: string, gpus: RemoteGpuMetric[]): void {
+    for (const g of gpus) {
+      const key = `${hostId}:${g.index}`;
+      const existing = this.gpuTrackers.get(key);
+      if (!existing) {
+        this.gpuTrackers.set(key, {
+          highPolls: g.utilPercent >= 30 ? 1 : 0,
+          lowPolls: 0,
+          peakMemMb: g.memUsedMb,
+          alertedIdle: false,
+        });
+      }
+    }
+  }
+
+  private async checkGpuDropAlerts(cfg: RemoteHostConfig, gpus: RemoteGpuMetric[]): Promise<void> {
+    const settings = this.deps.db.getSettings();
+    if (settings.killSwitch) return;
+    for (const g of gpus) {
+      const key = `${cfg.id}:${g.index}`;
+      const tr = this.gpuTrackers.get(key) ?? {
+        highPolls: 0,
+        lowPolls: 0,
+        peakMemMb: 0,
+        alertedIdle: false,
+      };
+      if (g.utilPercent >= 30) {
+        tr.highPolls += 1;
+        tr.lowPolls = 0;
+        tr.peakMemMb = Math.max(tr.peakMemMb, g.memUsedMb);
+        tr.alertedIdle = false;
+      } else if (g.utilPercent <= 5) {
+        tr.lowPolls += 1;
+        const memDropped = tr.peakMemMb > 4000 && g.memUsedMb < tr.peakMemMb * 0.4;
+        if (tr.highPolls >= 2 && tr.lowPolls >= 2 && memDropped && !tr.alertedIdle) {
+          tr.alertedIdle = true;
+          tr.highPolls = 0;
+          await this.deps.notifier.notify({
+            dedupKey: `gpu_idle:${cfg.id}:${g.index}`,
+            priority: 'P2',
+            cardTemplate: 'blue',
+            title: `[${cfg.label}] GPU #${g.index} 已空闲（任务可能结束）`,
+            body: `**${g.name}** 利用率降至 **${Math.round(g.utilPercent)}%**，显存从峰值 **${(tr.peakMemMb / 1024).toFixed(1)} GiB** 降至 **${(g.memUsedMb / 1024).toFixed(1)} GiB**。建议确认训练/评测任务是否正常收尾。`,
+            cardFields: [
+              { label: '设备', value: cfg.label },
+              { label: 'GPU', value: `#${g.index} ${g.name}` },
+            ],
+          });
+        }
+      }
+      this.gpuTrackers.set(key, tr);
+    }
+  }
+
+  async probeDueHosts(options: { force?: boolean; silent?: boolean } = {}): Promise<RemoteHostSnapshot[]> {
+    const configs = this.listConfigs().filter((c) => c.enabled);
+    const nowMs = Date.now();
+    const results: RemoteHostSnapshot[] = [];
+    for (const cfg of configs) {
+      const dueAt = this.nextPollAtMs.get(cfg.id) ?? 0;
+      if (!options.force && nowMs < dueAt) continue;
+      const snap = await this.probeHost(cfg.id, options);
+      if (snap) results.push(snap);
+    }
+    if (!this.baselineSeeded) {
+      this.baselineSeeded = true;
+    }
+    return results;
+  }
+
+  /**
+   * Fetch recent transcript lines on demand for a remote session detail drawer.
+   */
+  async fetchRemoteSessionTranscript(session: AgentSession): Promise<string[]> {
+    const hostId = session.hostId;
+    if (!hostId || hostId === 'local') return [];
+    const cfg = this.listConfigs().find((c) => c.id === hostId);
+    const meta = session.sourceMeta ?? {};
+    const transcriptPath = typeof meta.transcriptPath === 'string' ? meta.transcriptPath : '';
+    const format = typeof meta.transcriptFormat === 'string' ? meta.transcriptFormat : 'agy';
+    const sshHost = cfg?.sshHost || (typeof meta.sshHost === 'string' ? meta.sshHost : '');
+
+    if (transcriptPath && sshHost && isValidRemoteTarget(sshHost, 'ssh')) {
+      const payload = JSON.stringify({ path: transcriptPath, format });
+      const scriptB64 = Buffer.from(REMOTE_TRANSCRIPT_TAIL_PY, 'utf8').toString('base64');
+      const res = await runCommandWithStdin(
+        'ssh',
+        this.buildSshArgs(sshHost, [
+          'python3',
+          '-c',
+          `"import base64;exec(base64.b64decode('${scriptB64}'))"`,
+        ]),
+        payload,
+        8000
+      );
+      if (res.ok) {
+        try {
+          const parsed = JSON.parse(res.stdout.trim()) as { lines?: string[] };
+          if (Array.isArray(parsed.lines)) return parsed.lines;
+        } catch {
+          // fall through
+        }
+      }
+    }
+
+    const orcaEnv =
+      cfg?.orcaEnvironment || (typeof meta.orcaEnvironment === 'string' ? meta.orcaEnvironment : '');
+    const termHandle =
+      typeof meta.orcaTerminalHandle === 'string' ? meta.orcaTerminalHandle : '';
+    if (orcaEnv && termHandle && isValidRemoteTarget(orcaEnv, 'orca')) {
+      const res = await runExecFile(
+        resolveOrcaBin(),
+        ['terminal', 'read', '--environment', orcaEnv, '--terminal', termHandle, '--screen', '--limit', '30', '--json'],
+        { timeoutMs: 8000 }
+      );
+      if (res.ok) {
+        try {
+          const parsed = JSON.parse(res.stdout) as { result?: { terminal?: { tail?: string[] } } };
+          return (parsed.result?.terminal?.tail ?? []).filter((l) => l.trim().length > 0).slice(-24);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    return [];
+  }
+
+  /**
+   * Discover candidate remote machines from Orca CLI environments/hosts and ~/.ssh/config (+ Includes).
+   */
+  async discoverCandidates(): Promise<DiscoveredRemoteCandidate[]> {
+    const existing = this.listConfigs();
+    const existingSet = new Set<string>();
+    for (const c of existing) {
+      existingSet.add(c.id.toLowerCase());
+      if (c.sshHost) existingSet.add(c.sshHost.toLowerCase());
+      if (c.orcaEnvironment) existingSet.add(c.orcaEnvironment.toLowerCase());
+    }
+
+    const map = new Map<string, DiscoveredRemoteCandidate>();
+    const merge = (
+      name: string,
+      source: 'orca_env' | 'orca_ssh' | 'ssh_config',
+      opts: { connected?: boolean; orcaEnv?: string } = {}
+    ) => {
+      const clean = name.trim();
+      if (!clean || clean === 'local' || clean.includes('*') || clean.includes('?')) return;
+      if (!isValidRemoteTarget(clean, 'ssh')) return;
+      const key = clean.toLowerCase();
+      const prev = map.get(key);
+      if (prev) {
+        if (!prev.sources.includes(source)) prev.sources.push(source);
+        if (opts.connected) prev.connected = true;
+        if (opts.orcaEnv) prev.orcaEnvironment = opts.orcaEnv;
+        return;
+      }
+      const suggestedId = slugifyHostId(clean);
+      map.set(key, {
+        suggestedId,
+        label: clean,
+        sshHost: source === 'orca_env' ? '' : clean,
+        orcaEnvironment: opts.orcaEnv,
+        sources: [source],
+        connected: Boolean(opts.connected),
+        alreadyAdded: existingSet.has(key) || existingSet.has(suggestedId),
+      });
+    };
+
+    // 1. Parse ~/.ssh/config and Include files (strictly Host lines only; never reads keys)
+    const visited = new Set<string>();
+    const parseSshFile = (filePath: string, depth = 0) => {
+      if (depth > 3) return;
+      const resolved = filePath.startsWith('~')
+        ? path.join(this.homeDir, filePath.slice(1))
+        : path.isAbsolute(filePath)
+          ? filePath
+          : path.join(this.homeDir, '.ssh', filePath);
+      if (visited.has(resolved) || !fs.existsSync(resolved)) return;
+      visited.add(resolved);
+      try {
+        const content = fs.readFileSync(resolved, 'utf8');
+        for (const rawLine of content.split('\n')) {
+          const line = rawLine.replace(/#.*$/, '').trim();
+          if (!line) continue;
+          const inc = line.match(/^Include\s+(.+)$/i);
+          if (inc) {
+            for (const pattern of inc[1].split(/\s+/)) {
+              if (!pattern) continue;
+              if (pattern.includes('*')) {
+                const dir = path.dirname(
+                  pattern.startsWith('~') ? path.join(this.homeDir, pattern.slice(1)) : pattern
+                );
+                if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+                  for (const entry of fs.readdirSync(dir)) {
+                    parseSshFile(path.join(dir, entry), depth + 1);
+                  }
+                }
+              } else {
+                parseSshFile(pattern, depth + 1);
+              }
+            }
+            continue;
+          }
+          const hm = line.match(/^Host\s+(.+)$/i);
+          if (hm) {
+            for (const token of hm[1].split(/\s+/)) {
+              if (token && !token.startsWith('!') && !token.includes('*') && !token.includes('?')) {
+                merge(token, 'ssh_config');
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore unreadable ssh config file
+      }
+    };
+    parseSshFile(path.join(this.homeDir, '.ssh', 'config'));
+
+    // 2. Query Orca host list (if installed & running)
+    const orcaBin = resolveOrcaBin();
+    const hostRes = await runExecFile(orcaBin, ['host', 'list', '--json'], { timeoutMs: 3500 });
+    if (hostRes.ok) {
+      try {
+        const parsed = JSON.parse(hostRes.stdout) as {
+          result?: {
+            hosts?: Array<{ kind?: string; name?: string; connected?: boolean }>;
+          };
+        };
+        for (const h of parsed.result?.hosts ?? []) {
+          if (!h.name) continue;
+          if (h.kind === 'environment') {
+            merge(h.name, 'orca_env', { connected: true, orcaEnv: h.name });
+          } else if (h.kind === 'ssh') {
+            merge(h.name, 'orca_ssh', { connected: Boolean(h.connected) });
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // Ensure sshHost populated when candidate also appeared in orca_ssh or ssh_config
+    const list = Array.from(map.values()).map((c) => {
+      if (!c.sshHost && (c.sources.includes('ssh_config') || c.sources.includes('orca_ssh'))) {
+        return { ...c, sshHost: c.label };
+      }
+      return c;
+    });
+
+    // Sort: connected first, orca_env first, jump/proxy hosts last
+    const isProxy = (name: string) => /(^jump|proxy|\.workspace\.)/i.test(name);
+    list.sort((a, b) => {
+      if (a.connected !== b.connected) return a.connected ? -1 : 1;
+      const aEnv = a.sources.includes('orca_env');
+      const bEnv = b.sources.includes('orca_env');
+      if (aEnv !== bEnv) return aEnv ? -1 : 1;
+      const aP = isProxy(a.label);
+      const bP = isProxy(b.label);
+      if (aP !== bP) return aP ? 1 : -1;
+      return a.label.localeCompare(b.label);
+    });
+    return list;
+  }
+}

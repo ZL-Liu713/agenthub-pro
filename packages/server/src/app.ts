@@ -32,6 +32,7 @@ import {
 } from './services/taskRunnerService.js';
 import { TopologyService } from './services/topologyService.js';
 import { InboxDigestService } from './services/inboxDigestService.js';
+import { RemoteHostService } from './services/remoteHostService.js';
 
 export interface AppContext {
   app: FastifyInstance;
@@ -43,6 +44,7 @@ export interface AppContext {
   notifier: NotificationService;
   watchdog: WatchdogService;
   radar: RadarService;
+  remoteHosts: RemoteHostService;
   usageService: UsageService;
   taskRunner: TaskRunnerService;
   topologyService: TopologyService;
@@ -81,6 +83,10 @@ export async function buildApp(options: {
     },
     options.homeDir
   );
+  const remoteHosts = new RemoteHostService(
+    { db, sessionService, notifier },
+    { homeDir: options.homeDir }
+  );
   const inboxDigest = new InboxDigestService(
     {
       db,
@@ -91,6 +97,7 @@ export async function buildApp(options: {
       usageService,
       taskRunner,
       notifier,
+      remoteHosts,
     },
     options.homeDir
   );
@@ -283,6 +290,7 @@ export async function buildApp(options: {
     const q = req.query as {
       runtime?: RuntimeKind;
       status?: SessionStatus;
+      hostId?: string;
       q?: string;
       refresh?: string;
       limit?: string;
@@ -290,12 +298,15 @@ export async function buildApp(options: {
     if (q.refresh === 'true') {
       await sessionService.refreshAll();
     }
-    const items = sessionService.list({
+    let items = sessionService.list({
       runtime: q.runtime,
       status: q.status,
       q: q.q,
-      limit: q.limit ? Number.parseInt(q.limit, 10) : 120,
+      limit: q.limit ? Number.parseInt(q.limit, 10) : 180,
     });
+    if (q.hostId && q.hostId !== 'all') {
+      items = items.filter((s) => (s.hostId ?? 'local') === q.hostId);
+    }
     return { items };
   });
 
@@ -308,8 +319,96 @@ export async function buildApp(options: {
     const { id } = req.params as { id: string };
     const detail = sessionService.getDetail(decodeURIComponent(id));
     if (!detail) return reply.code(404).send({ error: 'Session not found' });
-    const gitContext = await inboxDigest.getSessionGitContext(detail.session.workspacePath);
-    return { ...detail, gitContext };
+    const isRemote = Boolean(detail.session.hostId && detail.session.hostId !== 'local');
+    const recentTranscript = isRemote
+      ? await remoteHosts.fetchRemoteSessionTranscript(detail.session)
+      : detail.recentTranscript;
+    const gitContext = isRemote
+      ? null
+      : await inboxDigest.getSessionGitContext(detail.session.workspacePath);
+    return { session: detail.session, recentTranscript, gitContext };
+  });
+
+  // Remote Hosts (SSH stateless probe + Orca paired environment fallback)
+  app.get('/api/remote-hosts', async () => ({
+    items: remoteHosts.listSnapshots(),
+  }));
+
+  app.get('/api/remote-hosts/discover', async () => ({
+    items: await remoteHosts.discoverCandidates(),
+  }));
+
+  app.post('/api/remote-hosts/test', async (req) => {
+    const body = (req.body as {
+      mode?: 'auto' | 'ssh' | 'orca';
+      sshHost?: string;
+      orcaEnvironment?: string;
+    }) ?? {};
+    return remoteHosts.testConnection(body);
+  });
+
+  app.post('/api/remote-hosts/probe-all', async () => {
+    const items = await remoteHosts.probeDueHosts({ force: true });
+    return { items };
+  });
+
+  app.post('/api/remote-hosts', async (req, reply) => {
+    const body = (req.body as {
+      id?: string;
+      label: string;
+      mode?: 'auto' | 'ssh' | 'orca';
+      sshHost?: string;
+      orcaEnvironment?: string;
+      enabled?: boolean;
+      pollIntervalSec?: number;
+      watchGpu?: boolean;
+      alertOnGpuDrop?: boolean;
+      tags?: string[];
+      probeNow?: boolean;
+    }) ?? { label: '' };
+    try {
+      const config = remoteHosts.upsertConfig(body);
+      if (config.enabled && body.probeNow !== false) {
+        void remoteHosts.probeHost(config.id, { force: true });
+      }
+      return reply.code(201).send({ config, snapshot: remoteHosts.getSnapshot(config.id) });
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.patch('/api/remote-hosts/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const existing = remoteHosts.listConfigs().find((c) => c.id === id);
+    if (!existing) return reply.code(404).send({ error: 'Remote host not found' });
+    const patch = (req.body as Partial<typeof existing> & { probeNow?: boolean }) ?? {};
+    try {
+      const config = remoteHosts.upsertConfig({
+        ...existing,
+        ...patch,
+        id: existing.id,
+      });
+      if (config.enabled && patch.probeNow) {
+        void remoteHosts.probeHost(config.id, { force: true });
+      }
+      return { config, snapshot: remoteHosts.getSnapshot(config.id) };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/remote-hosts/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const ok = remoteHosts.deleteConfig(id);
+    if (!ok) return reply.code(404).send({ error: 'Remote host not found' });
+    return { ok: true };
+  });
+
+  app.post('/api/remote-hosts/:id/probe', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const snap = await remoteHosts.probeHost(id, { force: true });
+    if (!snap) return reply.code(404).send({ error: 'Remote host not found' });
+    return snap;
   });
 
   // Tasks
@@ -615,6 +714,7 @@ export async function buildApp(options: {
     notifier,
     watchdog,
     radar,
+    remoteHosts,
     usageService,
     taskRunner,
     topologyService,

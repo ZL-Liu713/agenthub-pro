@@ -14,6 +14,7 @@ import { UsageService } from '../src/services/usageService.js';
 import { TaskRunnerService } from '../src/services/taskRunnerService.js';
 import { InboxDigestService } from '../src/services/inboxDigestService.js';
 import { isReplyAskingForInput } from '../src/services/sessionService.js';
+import { RemoteHostService, isValidRemoteTarget } from '../src/services/remoteHostService.js';
 import { countRecentErrorLines } from '../src/utils/exec.js';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
@@ -818,6 +819,149 @@ describe('Plan A: log error filtering, question detection, silent watchdog basel
     // Second scan with no disk changes reports changed=false (avoids redundant SSE pushes)
     const second = svc.refreshFast();
     expect(second.changed).toBe(false);
+    appDb.close();
+  });
+
+  it('keeps AGY session running when a background task is active even after a progress text reply', () => {
+    const tmpHome = makeTempHome();
+    const agyDir = path.join(tmpHome, '.gemini', 'antigravity-cli');
+    fs.mkdirSync(agyDir, { recursive: true });
+    const cid = '2860a17e-0000-4000-8000-000000001285';
+    const sumDb = createDatabase(path.join(agyDir, 'conversation_summaries.db'));
+    sumDb.db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT,
+        workspace_uris TEXT, status TEXT, source TEXT, project_id TEXT,
+        agent_name TEXT, not_fully_idle INTEGER, killed INTEGER, last_user_input_time TEXT
+      );
+    `);
+    const oldIso = new Date(Date.now() - 2 * 86400_000).toISOString();
+    const replyIso = new Date(Date.now() - 18 * 60_000).toISOString();
+    sumDb.db
+      .prepare(
+        `INSERT INTO conversation_summaries VALUES
+          (?, '后台监控测试会话', 'p', 12, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'cli', 'p1', 'agy', 0, 0, ?)`
+      )
+      .run(cid, oldIso, tmpHome, replyIso);
+    sumDb.close();
+
+    const logDir = path.join(agyDir, 'brain', cid, '.system_generated', 'logs');
+    const tasksDir = path.join(agyDir, 'brain', cid, '.system_generated', 'tasks');
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.mkdirSync(tasksDir, { recursive: true });
+
+    const tp = path.join(logDir, 'transcript.jsonl');
+    const bgLines = [
+      { type: 'PLANNER_RESPONSE', status: 'DONE', created_at: replyIso, tool_calls: [{ name: 'run_command' }] },
+      {
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content: `Created At: ${replyIso}\nTool is running as a background task with task id: ${cid}/task-1285\n`,
+      },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: replyIso,
+        content: 'Phase 1 已启动后台验证脚本，正在持续监控输出。',
+      },
+    ];
+    fs.writeFileSync(tp, bgLines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    const past = new Date(Date.now() - 18 * 60_000);
+    fs.utimesSync(tp, past, past);
+    // task-1285.log updated just now -> session MUST remain running!
+    fs.writeFileSync(path.join(tasksDir, 'task-1285.log'), '[live] step 7 ok\n');
+
+    const appDb = createDatabase(':memory:');
+    const svc = new SessionService(appDb, tmpHome);
+    const r1 = svc.refreshFast();
+    const s1 = r1.sessions.find((s) => s.externalId === cid);
+    expect(s1?.status).toBe('running');
+    expect(s1?.preview).toContain('task-1285');
+
+    // Once SYSTEM_MESSAGE reports Task finished + final reply, immediately flips to completed!
+    const doneIso = new Date().toISOString();
+    bgLines.push(
+      {
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `Task id "${cid}/task-1285" finished with result: Command exited with code 0.`,
+      },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: doneIso,
+        content: '全部验证阶段已完成并通过。',
+      }
+    );
+    fs.writeFileSync(tp, bgLines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    const r2 = svc.refreshFast();
+    const s2 = r2.sessions.find((s) => s.externalId === cid);
+    expect(s2?.status).toBe('completed');
+    appDb.close();
+  });
+});
+
+describe('RemoteHostService validation, config persistence & session isolation', () => {
+  it('rejects unsafe SSH targets and preserves remote running sessions during local refreshFast', () => {
+    expect(isValidRemoteTarget('gpu-node-01', 'ssh')).toBe(true);
+    expect(isValidRemoteTarget('alice@10.0.0.5', 'ssh')).toBe(true);
+    expect(isValidRemoteTarget('-oProxyCommand=evil', 'ssh')).toBe(false);
+    expect(isValidRemoteTarget('host; rm -rf /', 'ssh')).toBe(false);
+
+    const tmpHome = makeTempHome();
+    const appDb = createDatabase(':memory:');
+    const sessions = new SessionService(appDb, tmpHome);
+    const notifier = new NotificationService(appDb, tmpHome);
+    const remote = new RemoteHostService({ db: appDb, sessionService: sessions, notifier }, { homeDir: tmpHome });
+
+    const cfg = remote.upsertConfig({
+      label: 'gpu-node-01',
+      mode: 'auto',
+      sshHost: 'gpu-node-01',
+      orcaEnvironment: 'gpu-node-01',
+      pollIntervalSec: 30,
+      watchGpu: true,
+      alertOnGpuDrop: false,
+    });
+    expect(cfg.id).toBe('gpu-node-01');
+    expect(remote.listConfigs()).toHaveLength(1);
+
+    sessions.upsertRemoteSessions(cfg.id, cfg.label, [
+      {
+        id: `remote:${cfg.id}:claude:sess-1`,
+        runtime: 'claude',
+        externalId: 'sess-1',
+        title: 'Remote training monitor',
+        preview: 'Running eval suite',
+        workspacePath: '/srv/project',
+        status: 'running',
+        model: 'claude-opus',
+        gitBranch: 'main',
+        stepCount: 5,
+        tokensUsed: 120_000,
+        lastActivityAt: new Date().toISOString(),
+        lastUserInputAt: null,
+        linkedTaskId: null,
+        hostId: cfg.id,
+        hostLabel: cfg.label,
+        sourceMeta: { sshHost: cfg.sshHost },
+      },
+    ]);
+
+    // Local fast scan MUST NOT demote remote running sessions
+    sessions.refreshFast();
+    const found = sessions.list().find((s) => s.id === `remote:${cfg.id}:claude:sess-1`);
+    expect(found?.status).toBe('running');
+    expect(found?.hostId).toBe('gpu-node-01');
+    expect(found?.hostLabel).toBe('gpu-node-01');
+
+    const pills = remote.getInboxHostPills(sessions.list());
+    expect(pills).toHaveLength(2);
+    expect(pills[1].runningSessions).toBe(1);
+
+    expect(remote.deleteConfig(cfg.id)).toBe(true);
+    expect(sessions.list().find((s) => s.hostId === cfg.id)).toBeUndefined();
     appDb.close();
   });
 });

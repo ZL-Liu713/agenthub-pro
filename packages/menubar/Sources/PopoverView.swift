@@ -21,9 +21,12 @@ struct PopoverView: View {
 
     @State private var tab: PopoverTab = .inbox
     @State private var selectedBucket: InboxBucket? = nil
+    @State private var selectedHostId: String? = nil
 
     private var activeItems: [InboxActionItem] {
-        store.snapshot?.items ?? []
+        let all = store.snapshot?.items ?? []
+        guard let hostFilter = selectedHostId else { return all }
+        return all.filter { ($0.hostId ?? "local") == hostFilter }
     }
 
     private var unackedDeliveredCount: Int {
@@ -237,7 +240,28 @@ struct PopoverView: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.bottom, 7)
+                .padding(.bottom, (snap.hosts?.count ?? 0) > 1 ? 4 : 7)
+
+                // Compact multi-host filter strip (shown when remote hosts are enabled)
+                if let hosts = snap.hosts, hosts.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            hostPillButton(id: nil, label: "全部", status: "online", running: 0, gpu: nil, isLocal: true)
+                            ForEach(hosts) { h in
+                                hostPillButton(
+                                    id: h.id,
+                                    label: h.isLocal ? "Mac" : h.label,
+                                    status: h.status,
+                                    running: h.runningSessions,
+                                    gpu: h.gpuSummary,
+                                    isLocal: h.isLocal
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                    }
+                    .padding(.bottom, 6)
+                }
 
                 Divider().opacity(0.18)
 
@@ -300,6 +324,61 @@ struct PopoverView: View {
                 Spacer()
             }
         }
+    }
+
+    private func hostPillButton(
+        id: String?,
+        label: String,
+        status: String,
+        running: Int,
+        gpu: String?,
+        isLocal: Bool
+    ) -> some View {
+        let active = selectedHostId == id
+        let dotColor: Color = status == "offline"
+            ? .red
+            : status == "degraded"
+                ? .orange
+                : running > 0
+                    ? .cyan
+                    : status == "online"
+                        ? .green
+                        : .gray
+        return Button {
+            selectedHostId = (id != nil && active) ? nil : id
+        } label: {
+            HStack(spacing: 3.5) {
+                if id != nil {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 5, height: 5)
+                }
+                Text(label)
+                    .font(.system(size: 9.5, weight: .semibold, design: isLocal ? .default : .monospaced))
+                    .foregroundColor(active ? .white : .white.opacity(0.75))
+                if running > 0 {
+                    Text("\(running)")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(.cyan)
+                }
+                if let g = gpu {
+                    Text(g)
+                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(.green)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(active ? Color.purple.opacity(0.26) : Color.white.opacity(0.05))
+            .overlay(
+                RoundedRectangle(cornerRadius: 4.5)
+                    .stroke(active ? Color.purple.opacity(0.65) : Color.white.opacity(0.08), lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+            .cornerRadius(4.5)
+            .contentShape(RoundedRectangle(cornerRadius: 4.5))
+        }
+        .buttonStyle(PillButtonStyle())
     }
 
     private func kpiPill(title: String, value: Int, color: Color, bucket: InboxBucket) -> some View {
@@ -370,6 +449,17 @@ struct PopoverView: View {
                     .background(Color.white.opacity(0.11))
                     .cornerRadius(4)
 
+                if item.isRemote {
+                    Text(item.hostLabel ?? item.hostId ?? "remote")
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundColor(Color.purple.opacity(0.95))
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.purple.opacity(0.18))
+                        .cornerRadius(4)
+                        .lineLimit(1)
+                }
+
                 Text(item.title)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.white)
@@ -417,7 +507,7 @@ struct PopoverView: View {
                         Task { await store.unackItem(item.id) }
                     }
                 } else {
-                    if item.kind == "daemon_down" && (item.runtime == "botmux" || item.runtime == "cc-connect") {
+                    if item.kind == "daemon_down" && !item.isRemote && (item.runtime == "botmux" || item.runtime == "cc-connect") {
                         miniButton("重启", icon: "arrow.clockwise", tint: .red, filled: true, disabled: isBusy) {
                             Task { await store.restartRuntime(item.runtime) }
                         }
@@ -441,7 +531,7 @@ struct PopoverView: View {
                         }
                     }
 
-                    if let ws = item.workspacePath, !ws.isEmpty {
+                    if !item.isRemote, let ws = item.workspacePath, !ws.isEmpty {
                         if item.bucket == .p2Delivered {
                             miniButton("目录", icon: "folder", tint: .gray) {
                                 store.openDirectory(ws)

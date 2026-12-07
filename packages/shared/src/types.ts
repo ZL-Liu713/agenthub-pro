@@ -1,4 +1,4 @@
-export type RuntimeKind = 'agy' | 'codex' | 'orca' | 'botmux' | 'cc-connect';
+export type RuntimeKind = 'agy' | 'codex' | 'claude' | 'orca' | 'botmux' | 'cc-connect';
 
 export type RuntimeHealth = 'healthy' | 'busy' | 'degraded' | 'down' | 'unknown';
 
@@ -44,6 +44,8 @@ export interface AgentSession {
   lastActivityAt: string;
   lastUserInputAt: string | null;
   linkedTaskId: string | null;
+  hostId?: string;
+  hostLabel?: string;
   sourceMeta: Record<string, unknown>;
 }
 
@@ -275,7 +277,9 @@ export type InboxItemKind =
   | 'task_human'
   | 'session_completed'
   | 'session_running'
-  | 'task_run';
+  | 'task_run'
+  | 'remote_offline'
+  | 'gpu_idle';
 
 export interface InboxActionItem {
   id: string;
@@ -283,6 +287,8 @@ export interface InboxActionItem {
   kind: InboxItemKind;
   priority: TaskPriority;
   runtime: RuntimeKind | 'system';
+  hostId?: string;
+  hostLabel?: string;
   title: string;
   summary: string;
   workspacePath: string | null;
@@ -311,6 +317,108 @@ export interface InboxRuntimePill {
   summary: string;
 }
 
+export type RemoteHostMode = 'auto' | 'ssh' | 'orca';
+
+export type RemoteHostStatus = 'online' | 'degraded' | 'offline' | 'disabled' | 'unknown';
+
+export interface RemoteHostConfig {
+  id: string;
+  label: string;
+  mode: RemoteHostMode;
+  sshHost: string;
+  orcaEnvironment?: string;
+  enabled: boolean;
+  pollIntervalSec: number;
+  watchGpu: boolean;
+  alertOnGpuDrop: boolean;
+  tags?: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RemoteGpuMetric {
+  index: number;
+  name: string;
+  utilPercent: number;
+  memUsedMb: number;
+  memTotalMb: number;
+  tempC: number | null;
+}
+
+export interface RemoteComputeProcess {
+  pid: number;
+  cpuPercent: number;
+  memPercent: number;
+  elapsed: string;
+  gpuMemMb: number | null;
+  command: string;
+}
+
+export interface RemoteRuntimeInfo {
+  id: RuntimeKind;
+  name: string;
+  health: RuntimeHealth;
+  processCount: number;
+  cpuPercent: number;
+  memoryMb: number;
+  activeSessions: number;
+  version: string | null;
+  summary: string;
+}
+
+export interface RemoteHostSnapshot {
+  config: RemoteHostConfig;
+  status: RemoteHostStatus;
+  channelUsed: 'ssh' | 'orca' | null;
+  latencyMs: number | null;
+  hostname: string | null;
+  os: string | null;
+  arch: string | null;
+  uptimeSec: number | null;
+  cpuCores: number | null;
+  load1m: number | null;
+  load5m: number | null;
+  load15m: number | null;
+  memTotalMb: number | null;
+  memUsedMb: number | null;
+  memUsagePercent: number | null;
+  gpus: RemoteGpuMetric[];
+  computeProcesses: RemoteComputeProcess[];
+  runtimes: RemoteRuntimeInfo[];
+  sessionsTotal: number;
+  runningSessions: number;
+  waitingSessions: number;
+  consecutiveFailures: number;
+  lastError: string | null;
+  lastCheckedAt: string | null;
+  lastOnlineAt: string | null;
+}
+
+export interface InboxHostPill {
+  id: string;
+  label: string;
+  isLocal: boolean;
+  status: RemoteHostStatus;
+  channelUsed: 'local' | 'ssh' | 'orca' | null;
+  runningSessions: number;
+  waitingSessions: number;
+  gpuSummary: string | null;
+  maxGpuUtil: number | null;
+  memUsagePercent: number | null;
+  load1m: number | null;
+  lastCheckedAt: string | null;
+}
+
+export interface DiscoveredRemoteCandidate {
+  suggestedId: string;
+  label: string;
+  sshHost: string;
+  orcaEnvironment?: string;
+  sources: Array<'orca_env' | 'orca_ssh' | 'ssh_config'>;
+  connected: boolean;
+  alreadyAdded: boolean;
+}
+
 export interface ActionInboxSnapshot {
   generatedAt: string;
   kpis: {
@@ -324,6 +432,7 @@ export interface ActionInboxSnapshot {
     cacheHitRate30d: number;
   };
   runtimes: InboxRuntimePill[];
+  hosts?: InboxHostPill[];
   items: InboxActionItem[];
   ackedCount: number;
   lastWatchdogRunAt: string | null;
@@ -344,6 +453,8 @@ export interface DailyDigestRepoCommit {
 export interface DailyDigestSessionItem {
   id: string;
   runtime: RuntimeKind;
+  hostId?: string;
+  hostLabel?: string;
   title: string;
   status: SessionStatus;
   conclusion: string;
