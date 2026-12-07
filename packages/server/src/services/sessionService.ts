@@ -1,0 +1,836 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { AgentSession, RuntimeKind, SessionStatus } from '@agenthub/shared';
+import type { AppDatabase } from '../db/database.js';
+import { openReadOnlySqlite } from '../db/database.js';
+import { readLogTail, runExecFile } from '../utils/exec.js';
+
+function normalizeWorkspaceUri(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let cleaned = raw.trim();
+  if (!cleaned) return null;
+  if (cleaned.startsWith('[')) {
+    try {
+      const arr = JSON.parse(cleaned) as string[];
+      cleaned = arr[0] ?? '';
+    } catch {
+      // ignore
+    }
+  } else if (cleaned.includes(',')) {
+    cleaned = cleaned.split(',')[0].trim();
+  }
+  if (cleaned.startsWith('file://')) {
+    cleaned = decodeURIComponent(cleaned.replace(/^file:\/\//, ''));
+  }
+  return cleaned || null;
+}
+
+function stripRoutingWrapper(raw: string): string {
+  // Remove Botmux XML routing prompt blocks if present
+  let text = raw.replace(/<botmux_routing>[\s\S]*?<\/botmux_routing>/gi, '').trim();
+  if (/^<botmux_routing>/i.test(text)) {
+    const afterTag = text.split(/\n{2,}/).slice(1).join(' ').trim();
+    text = afterTag || '飞书 Botmux 托管会话';
+  }
+  return text.replace(/<\/?[a-z_]+>/gi, ' ').trim();
+}
+
+function cleanSnippet(raw: string, maxLen = 260): string {
+  return stripRoutingWrapper(raw)
+    .replace(/```[\s\S]*?```/g, ' [代码] ')
+    .replace(/\[([^\]]+)\]\((?:file|https?):\/\/[^)]+\)/g, '$1')
+    .replace(/[#>*`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function isReplyAskingForInput(rawReply: string): boolean {
+  const trimmed = rawReply.replace(/```[\s\S]*?```/g, '').trim();
+  if (!trimmed) return false;
+  const tailLines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(-2);
+  if (tailLines.length === 0) return false;
+  const tail = tailLines.join(' ');
+  // Exclude trailing URL query strings
+  if (/https?:\/\/\S*\?\S*$/.test(tail)) return false;
+  if (/[？?]\s*[)）"'”’*]*$/.test(tail) && tail.length >= 8) {
+    return true;
+  }
+  return /(请确认|请选择|请回复|是否需要|是否继续|要我继续|需要我.*吗|告诉我你的|你希望先|哪一个方案|proceed\?|confirm\?)/i.test(
+    tail
+  );
+}
+
+interface AgyTranscriptInsight {
+  mtimeIso: string | null;
+  lastReply: string | null;
+  lastReplyRaw: string | null;
+  activeTools: string[];
+  askedQuestionTool: boolean;
+  endedWithFinalReply: boolean;
+  lastEntryType: string | null;
+  hasRecentError: boolean;
+  model: string | null;
+  tokensUsed: number;
+}
+
+const transcriptInsightCache = new Map<
+  string,
+  { mtimeMs: number; size: number; insight: AgyTranscriptInsight }
+>();
+
+function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | null {
+  if (!fs.existsSync(transcriptPath)) return null;
+  try {
+    const stat = fs.statSync(transcriptPath);
+    const cached = transcriptInsightCache.get(transcriptPath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.insight;
+    }
+
+    const mtimeIso = stat.mtime.toISOString();
+    const lines = readLogTail(transcriptPath, 60, 131_072);
+    let lastReply: string | null = null;
+    let lastReplyRaw: string | null = null;
+    let activeTools: string[] = [];
+    let askedQuestionTool = false;
+    let endedWithFinalReply = false;
+    let lastEntryType: string | null = null;
+    let hasRecentError = false;
+    let model: string | null = null;
+    let tokensUsed = 0;
+
+    for (const line of lines) {
+      if (!line.startsWith('{')) continue;
+      try {
+        const obj = JSON.parse(line) as {
+          type?: string;
+          source?: string;
+          status?: string;
+          model?: string;
+          content?: string;
+          text?: string;
+          input_tokens?: number;
+          output_tokens?: number;
+          cache_read_tokens?: number;
+          tool_calls?: Array<{ name?: string; function?: { name?: string } }>;
+        };
+        if (obj.model) model = obj.model;
+        if (obj.type) lastEntryType = obj.type;
+        if (obj.type === 'USER_INPUT' || obj.source === 'USER' || obj.type === 'GENERIC') {
+          endedWithFinalReply = false;
+        }
+        if (obj.type === 'PLANNER_RESPONSE') {
+          tokensUsed +=
+            Number(obj.input_tokens ?? 0) +
+            Number(obj.output_tokens ?? 0) +
+            Number(obj.cache_read_tokens ?? 0);
+          const calls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
+          const toolNames = calls
+            .map((c) => c.name || c.function?.name || '')
+            .filter(Boolean);
+          if (toolNames.length > 0) {
+            activeTools = toolNames;
+            askedQuestionTool = toolNames.includes('ask_question');
+            endedWithFinalReply = false;
+          } else {
+            activeTools = [];
+            askedQuestionTool = false;
+          }
+          const rawContent = String(obj.content ?? obj.text ?? '').trim();
+          const isInternalSentinel =
+            rawContent === 'BOTMUX_NOTHING_TO_SEND' || rawContent === 'NO_REPLY';
+          if (rawContent && !isInternalSentinel) {
+            lastReplyRaw = rawContent;
+            lastReply = cleanSnippet(rawContent, 280);
+          }
+          if (toolNames.length === 0 && rawContent && obj.status !== 'RUNNING') {
+            endedWithFinalReply = true;
+          }
+          if (obj.status && /ERROR|FAIL/i.test(obj.status)) {
+            hasRecentError = true;
+          } else {
+            hasRecentError = false;
+          }
+        }
+      } catch {
+        // ignore malformed line
+      }
+    }
+
+    const insight: AgyTranscriptInsight = {
+      mtimeIso,
+      lastReply,
+      lastReplyRaw,
+      activeTools,
+      askedQuestionTool,
+      endedWithFinalReply,
+      lastEntryType,
+      hasRecentError,
+      model,
+      tokensUsed,
+    };
+    if (transcriptInsightCache.size > 240) {
+      transcriptInsightCache.clear();
+    }
+    transcriptInsightCache.set(transcriptPath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      insight,
+    });
+    return insight;
+  } catch {
+    return null;
+  }
+}
+
+interface BotmuxUsageMeta {
+  lastTsIso: string;
+  lastTsMs: number;
+  tokensUsed: number;
+  model: string | null;
+  title: string | null;
+  cliSessionId: string | null;
+}
+
+function readRecentBotmuxUsage(homeDir: string): Map<string, BotmuxUsageMeta> {
+  const map = new Map<string, BotmuxUsageMeta>();
+  const usageDir = path.join(homeDir, '.botmux', 'usage');
+  if (!fs.existsSync(usageDir)) return map;
+  try {
+    const files = fs
+      .readdirSync(usageDir)
+      .filter((f) => f.endsWith('.jsonl'))
+      .sort()
+      .slice(-3);
+    for (const f of files) {
+      const content = fs.readFileSync(path.join(usageDir, f), 'utf8');
+      for (const line of content.split('\n')) {
+        if (!line.startsWith('{')) continue;
+        try {
+          const obj = JSON.parse(line) as {
+            ts?: string;
+            sessionId?: string;
+            cliSessionId?: string;
+            title?: string;
+            model?: string;
+            inputTokens?: number;
+            outputTokens?: number;
+            cacheReadTokens?: number;
+          };
+          if (!obj.sessionId || !obj.ts) continue;
+          const tsMs = Date.parse(obj.ts);
+          if (Number.isNaN(tsMs)) continue;
+          const tokens =
+            Number(obj.inputTokens ?? 0) +
+            Number(obj.outputTokens ?? 0) +
+            Number(obj.cacheReadTokens ?? 0);
+          const prev = map.get(obj.sessionId);
+          if (!prev) {
+            map.set(obj.sessionId, {
+              lastTsIso: new Date(tsMs).toISOString(),
+              lastTsMs: tsMs,
+              tokensUsed: tokens,
+              model: obj.model ?? null,
+              title: obj.title ?? null,
+              cliSessionId: obj.cliSessionId ?? null,
+            });
+          } else {
+            prev.tokensUsed += tokens;
+            if (tsMs >= prev.lastTsMs) {
+              prev.lastTsMs = tsMs;
+              prev.lastTsIso = new Date(tsMs).toISOString();
+              if (obj.model) prev.model = obj.model;
+              if (obj.title) prev.title = obj.title;
+              if (obj.cliSessionId) prev.cliSessionId = obj.cliSessionId;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return map;
+}
+
+export class SessionService {
+  private lastRefreshMs = 0;
+  private lastFingerprint = '';
+
+  constructor(
+    private readonly appDb: AppDatabase,
+    private readonly homeDir = os.homedir()
+  ) {}
+
+  getLastRefreshMs(): number {
+    return this.lastRefreshMs;
+  }
+
+  private computeFingerprint(sessions: AgentSession[]): string {
+    return sessions
+      .filter((s) => s.status !== 'idle')
+      .map((s) => `${s.id}|${s.status}|${s.lastActivityAt}|${s.preview.slice(0, 40)}`)
+      .sort()
+      .join('\n');
+  }
+
+  private persistCollected(collected: AgentSession[], demoteRuntimes?: RuntimeKind[]): boolean {
+    const linkedRows = this.appDb.db
+      .prepare('SELECT id, linked_session_id FROM tasks WHERE linked_session_id IS NOT NULL')
+      .all() as Array<{ id: string; linked_session_id: string }>;
+    const taskBySession = new Map(linkedRows.map((r) => [r.linked_session_id, r.id]));
+
+    const now = new Date().toISOString();
+    const stmt = this.appDb.db.prepare(`
+      INSERT INTO sessions (
+        id, runtime, external_id, title, preview, workspace_path, status, model,
+        git_branch, step_count, tokens_used, last_activity_at, last_user_input_at,
+        linked_task_id, source_meta_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        title = excluded.title,
+        preview = excluded.preview,
+        workspace_path = excluded.workspace_path,
+        status = excluded.status,
+        model = excluded.model,
+        git_branch = excluded.git_branch,
+        step_count = excluded.step_count,
+        tokens_used = excluded.tokens_used,
+        last_activity_at = excluded.last_activity_at,
+        last_user_input_at = excluded.last_user_input_at,
+        linked_task_id = COALESCE(excluded.linked_task_id, sessions.linked_task_id),
+        source_meta_json = excluded.source_meta_json,
+        updated_at = excluded.updated_at
+    `);
+
+    const collectedIds = new Set<string>();
+    for (const s of collected) {
+      collectedIds.add(s.id);
+      const linkedTaskId = taskBySession.get(s.id) ?? s.linkedTaskId ?? null;
+      s.linkedTaskId = linkedTaskId;
+      stmt.run(
+        s.id,
+        s.runtime,
+        s.externalId,
+        s.title,
+        s.preview,
+        s.workspacePath,
+        s.status,
+        s.model,
+        s.gitBranch,
+        s.stepCount,
+        s.tokensUsed,
+        s.lastActivityAt,
+        s.lastUserInputAt,
+        linkedTaskId,
+        JSON.stringify(s.sourceMeta),
+        now
+      );
+    }
+
+    // Demote stale DB rows no longer freshly collected so ghost "running" counts never linger
+    const activeInDb = this.appDb.db
+      .prepare("SELECT id, runtime FROM sessions WHERE status IN ('running', 'stalled', 'waiting_input')")
+      .all() as Array<{ id: string; runtime: RuntimeKind }>;
+    const demoteStmt = this.appDb.db.prepare(
+      "UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?"
+    );
+    const scope = demoteRuntimes ? new Set(demoteRuntimes) : null;
+    for (const row of activeInDb) {
+      if (scope && !scope.has(row.runtime)) continue;
+      if (!collectedIds.has(row.id)) {
+        demoteStmt.run(now, row.id);
+      }
+    }
+
+    // If running fast scan without botmux CLI, expire stale botmux 'running' rows (>1 min quiet)
+    if (scope && !scope.has('botmux')) {
+      const cutoffIso = new Date(Date.now() - 60_000).toISOString();
+      this.appDb.db
+        .prepare(
+          "UPDATE sessions SET status = 'completed', updated_at = ? WHERE runtime = 'botmux' AND status = 'running' AND last_activity_at < ?"
+        )
+        .run(now, cutoffIso);
+    }
+
+    this.lastRefreshMs = Date.now();
+    const fp = this.computeFingerprint(this.list({ limit: 160 }));
+    const changed = fp !== this.lastFingerprint;
+    this.lastFingerprint = fp;
+    return changed;
+  }
+
+  /**
+   * Lightweight, zero-subprocess session refresh (~5-20ms).
+   * Reads only local read-only SQLite DBs & mtime-cached AGY transcripts.
+   */
+  refreshFast(): { sessions: AgentSession[]; changed: boolean; durationMs: number } {
+    const startMs = Date.now();
+    const settings = this.appDb.getSettings();
+    const stalledMin = Math.max(settings.stalledSessionThresholdMin, 10);
+    const collected: AgentSession[] = [
+      ...this.collectAgySessions(stalledMin),
+      ...this.collectCodexSessions(),
+      ...this.collectOrcaWorkspaces(),
+    ];
+    const changed = this.persistCollected(collected, ['agy', 'codex', 'orca']);
+    return {
+      sessions: this.list(),
+      changed,
+      durationMs: Date.now() - startMs,
+    };
+  }
+
+  async refreshAll(): Promise<AgentSession[]> {
+    const settings = this.appDb.getSettings();
+    const stalledMin = Math.max(settings.stalledSessionThresholdMin, 10);
+    const botmuxSessions = await this.collectBotmuxSessions();
+    const collected: AgentSession[] = [
+      ...this.collectAgySessions(stalledMin),
+      ...this.collectCodexSessions(),
+      ...botmuxSessions,
+      ...this.collectOrcaWorkspaces(),
+    ];
+    this.persistCollected(collected);
+    return this.list();
+  }
+
+  private collectAgySessions(stalledMin: number): AgentSession[] {
+    const dbPath = path.join(this.homeDir, '.gemini', 'antigravity-cli', 'conversation_summaries.db');
+    const ro = openReadOnlySqlite(dbPath);
+    if (!ro) return [];
+    const results: AgentSession[] = [];
+    const nowMs = Date.now();
+    try {
+      const rows = ro
+        .prepare(
+          `SELECT conversation_id, title, preview, step_count, last_modified_time,
+                  workspace_uris, status, source, project_id, agent_name,
+                  not_fully_idle, killed, last_user_input_time
+           FROM conversation_summaries
+           ORDER BY last_modified_time DESC
+           LIMIT 120`
+        )
+        .all() as Array<Record<string, unknown>>;
+
+      for (const r of rows) {
+        const extId = String(r.conversation_id);
+        const dbLastMs = r.last_modified_time ? Date.parse(String(r.last_modified_time)) : nowMs;
+        const safeDbLastMs = Number.isNaN(dbLastMs) ? nowMs : dbLastMs;
+        const lastUserInputAt = r.last_user_input_time
+          ? new Date(String(r.last_user_input_time)).toISOString()
+          : null;
+        const killed = Number(r.killed ?? 0) === 1;
+        const rawStatus = String(r.status ?? '').toUpperCase();
+        const notFullyIdle = Number(r.not_fully_idle ?? 0) === 1 && !killed;
+        const isExplicitRunning =
+          !killed && (rawStatus.includes('RUNNING') || notFullyIdle);
+        const isExplicitWaiting = !killed && rawStatus.includes('WAIT');
+
+        const transcriptPath = path.join(
+          this.homeDir,
+          '.gemini',
+          'antigravity-cli',
+          'brain',
+          extId,
+          '.system_generated',
+          'logs',
+          'transcript.jsonl'
+        );
+
+        // Always stat transcript.jsonl first (fast!) so stale DB mtime never hides live running runs
+        let transcriptStatMs = 0;
+        try {
+          if (fs.existsSync(transcriptPath)) {
+            transcriptStatMs = fs.statSync(transcriptPath).mtimeMs;
+          }
+        } catch {
+          // ignore
+        }
+        const preEffectiveMs = Math.max(safeDbLastMs, transcriptStatMs);
+        const roughAgeHours = (nowMs - preEffectiveMs) / 3600_000;
+        const insight =
+          roughAgeHours <= 36 || isExplicitRunning || isExplicitWaiting
+            ? inspectAgyTranscript(transcriptPath)
+            : null;
+
+        const transcriptMs = insight?.mtimeIso ? Date.parse(insight.mtimeIso) : transcriptStatMs;
+        const effectiveMs = Math.max(safeDbLastMs, Number.isNaN(transcriptMs) ? 0 : transcriptMs);
+        const lastActivityAt = new Date(effectiveMs).toISOString();
+        const ageMin = (nowMs - effectiveMs) / 60_000;
+        // Zero tail drag: if transcript already ends with a final assistant text reply (no tool_calls),
+        // flip immediately to completed/waiting_input instead of holding 'running' for 45s.
+        const transcriptAgeMs = transcriptStatMs > 0 ? nowMs - transcriptStatMs : Infinity;
+        const transcriptMidTurn =
+          Boolean(insight) &&
+          !insight!.endedWithFinalReply &&
+          ((insight!.activeTools.length > 0 && transcriptAgeMs <= 120_000) ||
+            ((insight!.lastEntryType === 'USER_INPUT' || insight!.lastEntryType === 'GENERIC') &&
+              transcriptAgeMs <= 120_000) ||
+            transcriptAgeMs <= 20_000);
+        const transcriptFreshRunning = transcriptStatMs > 0 && transcriptMidTurn;
+
+        let status: SessionStatus = 'idle';
+        if (killed) {
+          status = 'idle';
+        } else if (insight?.hasRecentError && ageMin <= 180) {
+          status = 'errored';
+        } else if (isExplicitWaiting || (insight?.askedQuestionTool && ageMin <= 720)) {
+          status = 'waiting_input';
+        } else if (isExplicitRunning || transcriptFreshRunning) {
+          if (ageMin <= stalledMin) {
+            status = 'running';
+          } else if (ageMin <= 120) {
+            status = 'stalled';
+          } else {
+            status = 'idle';
+          }
+        } else if (ageMin <= 1440) {
+          // Recently idle within 24h: distinguish waiting-for-user question vs completed delivery
+          if (insight?.lastReplyRaw && ageMin <= 360 && isReplyAskingForInput(insight.lastReplyRaw)) {
+            status = 'waiting_input';
+          } else if (insight?.lastReply || Number(r.step_count ?? 0) >= 2) {
+            status = 'completed';
+          } else {
+            status = 'idle';
+          }
+        }
+
+        const activeToolText =
+          status === 'running' && insight?.activeTools.length
+            ? `正在调用 ${insight.activeTools.slice(0, 3).join(', ')}`
+            : null;
+        const preview =
+          activeToolText ??
+          insight?.lastReply ??
+          cleanSnippet(String(r.preview || ''), 280);
+
+        results.push({
+          id: `agy:${extId}`,
+          runtime: 'agy',
+          externalId: extId,
+          title: String(r.title || r.preview || extId).slice(0, 120),
+          preview,
+          workspacePath: normalizeWorkspaceUri(String(r.workspace_uris || '')),
+          status,
+          model: insight?.model || String(r.agent_name || 'Antigravity'),
+          gitBranch: null,
+          stepCount: Number(r.step_count ?? 0),
+          tokensUsed: insight?.tokensUsed ?? 0,
+          lastActivityAt,
+          lastUserInputAt,
+          linkedTaskId: null,
+          sourceMeta: {
+            source: r.source ?? 'cli',
+            rawStatus,
+            projectId: r.project_id ?? '',
+            killed,
+            lastReply: insight?.lastReply ?? null,
+            activeTools: insight?.activeTools ?? [],
+            askedQuestionTool: insight?.askedQuestionTool ?? false,
+            transcriptPath,
+          },
+        });
+      }
+    } catch {
+      // ignore read errors
+    } finally {
+      ro.close();
+    }
+    return results;
+  }
+
+  private collectCodexSessions(): AgentSession[] {
+    const dbPath = path.join(this.homeDir, '.codex', 'state_5.sqlite');
+    const ro = openReadOnlySqlite(dbPath);
+    if (!ro) return [];
+    const results: AgentSession[] = [];
+    const nowMs = Date.now();
+    try {
+      const rows = ro
+        .prepare(
+          `SELECT id, title, preview, first_user_message, cwd, model, reasoning_effort,
+                  tokens_used, git_branch, updated_at_ms, updated_at, source, archived
+           FROM threads
+           WHERE archived = 0
+           ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC
+           LIMIT 120`
+        )
+        .all() as Array<Record<string, unknown>>;
+
+      for (const r of rows) {
+        const extId = String(r.id);
+        const ms = Number(r.updated_at_ms || Number(r.updated_at || 0) * 1000) || nowMs;
+        const lastActivityAt = new Date(ms).toISOString();
+        const ageMin = (nowMs - ms) / 60_000;
+        const status: SessionStatus =
+          ageMin <= 1 ? 'running' : ageMin <= 1440 ? 'completed' : 'idle';
+        const rawTitle = String(r.title || r.first_user_message || r.preview || extId);
+        const title = (cleanSnippet(rawTitle, 110) || 'Codex 会话').slice(0, 120);
+        const preview = cleanSnippet(String(r.preview || r.first_user_message || ''), 280);
+        results.push({
+          id: `codex:${extId}`,
+          runtime: 'codex',
+          externalId: extId,
+          title,
+          preview,
+          workspacePath: (r.cwd as string | null) ?? null,
+          status,
+          model: r.model
+            ? `${String(r.model)}${r.reasoning_effort ? ` (${String(r.reasoning_effort)})` : ''}`
+            : 'Codex',
+          gitBranch: (r.git_branch as string | null) ?? null,
+          stepCount: 0,
+          tokensUsed: Number(r.tokens_used ?? 0),
+          lastActivityAt,
+          lastUserInputAt: lastActivityAt,
+          linkedTaskId: null,
+          sourceMeta: {
+            source: r.source ?? 'codex',
+            readOnly: true,
+          },
+        });
+      }
+    } catch {
+      // ignore
+    } finally {
+      ro.close();
+    }
+    return results;
+  }
+
+  private async collectBotmuxSessions(): Promise<AgentSession[]> {
+    const botmuxBin = path.join(this.homeDir, '.botmux', 'bin', 'botmux');
+    if (!fs.existsSync(botmuxBin)) return [];
+    const res = await runExecFile(botmuxBin, ['list', '--plain'], { timeoutMs: 4000 });
+    if (!res.ok) return [];
+
+    const usageMap = readRecentBotmuxUsage(this.homeDir);
+    const nowMs = Date.now();
+    const results: AgentSession[] = [];
+
+    for (const line of res.stdout.split('\n')) {
+      if (!line.includes('│') || line.trim().startsWith('id ')) continue;
+      const cols = line.split('│').map((c) => c.trim());
+      if (cols.length < 7) continue;
+
+      // Support actual 8-column format: id | bot | title | working dir | pid | uptime | status | target
+      let extId = '';
+      let botLabel = 'bot';
+      let title = '';
+      let workingDir = '';
+      let pidStr = '';
+      let uptime = '';
+      let statusStr = '';
+      let target = '';
+      if (cols.length >= 8) {
+        [extId, botLabel, title, workingDir, pidStr, uptime, statusStr, target] = cols;
+      } else {
+        [extId, title, workingDir, pidStr, uptime, statusStr, target] = cols;
+      }
+      if (!extId || extId === 'id') continue;
+
+      const wrapperOnline = /^online$/i.test(statusStr);
+      const usage = usageMap.get(extId);
+      const ageMin = usage ? (nowMs - usage.lastTsMs) / 60_000 : Infinity;
+      let status: SessionStatus = 'idle';
+      if (wrapperOnline && ageMin <= 1) {
+        status = 'running';
+      } else if (usage && ageMin <= 1440) {
+        status = 'completed';
+      }
+
+      const resolvedTitle = (usage?.title || title || extId).slice(0, 120);
+      const cleanWorkingDir = workingDir && !workingDir.includes('…') ? workingDir : null;
+      const lastActivityAt = usage
+        ? usage.lastTsIso
+        : new Date(nowMs - 48 * 3600_000).toISOString();
+
+      results.push({
+        id: `botmux:${extId}`,
+        runtime: 'botmux',
+        externalId: extId,
+        title: resolvedTitle,
+        preview: `${botLabel} · ${wrapperOnline ? '常驻在线' : '休眠'} (${uptime})`,
+        workspacePath: cleanWorkingDir,
+        status,
+        model: usage?.model || botLabel,
+        gitBranch: null,
+        stepCount: 0,
+        tokensUsed: usage?.tokensUsed ?? 0,
+        lastActivityAt,
+        lastUserInputAt: usage?.lastTsIso ?? null,
+        linkedTaskId: null,
+        sourceMeta: {
+          bot: botLabel,
+          pid: Number.parseInt(pidStr, 10) || null,
+          uptime,
+          target,
+          wrapperOnline,
+          rawWorkingDir: workingDir,
+          cliSessionId: usage?.cliSessionId ?? null,
+        },
+      });
+    }
+    return results;
+  }
+
+  private collectOrcaWorkspaces(): AgentSession[] {
+    const wsDir = path.join(this.homeDir, 'orca', 'workspaces');
+    if (!fs.existsSync(wsDir)) return [];
+    const results: AgentSession[] = [];
+    const nowMs = Date.now();
+    try {
+      for (const entry of fs.readdirSync(wsDir)) {
+        if (entry.startsWith('.')) continue;
+        const full = path.join(wsDir, entry);
+        const st = fs.statSync(full);
+        if (!st.isDirectory()) continue;
+        const lastActivityAt = st.mtime.toISOString();
+        const ageMin = (nowMs - st.mtimeMs) / 60_000;
+        results.push({
+          id: `orca:${entry}`,
+          runtime: 'orca',
+          externalId: entry,
+          title: `Orca Workspace: ${entry}`,
+          preview: full,
+          workspacePath: full,
+          status: ageMin <= 1 ? 'running' : 'idle',
+          model: 'Orca',
+          gitBranch: null,
+          stepCount: 0,
+          tokensUsed: 0,
+          lastActivityAt,
+          lastUserInputAt: null,
+          linkedTaskId: null,
+          sourceMeta: { workspaceDir: full },
+        });
+      }
+    } catch {
+      // ignore
+    }
+    return results;
+  }
+
+  list(filters: {
+    runtime?: RuntimeKind;
+    status?: SessionStatus;
+    q?: string;
+    limit?: number;
+  } = {}): AgentSession[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filters.runtime) {
+      clauses.push('runtime = ?');
+      params.push(filters.runtime);
+    }
+    if (filters.status) {
+      clauses.push('status = ?');
+      params.push(filters.status);
+    }
+    if (filters.q && filters.q.trim()) {
+      clauses.push('(title LIKE ? OR preview LIKE ? OR workspace_path LIKE ?)');
+      const like = `%${filters.q.trim()}%`;
+      params.push(like, like, like);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.min(Math.max(filters.limit ?? 100, 1), 300);
+    params.push(limit);
+
+    const rows = this.appDb.db
+      .prepare(`SELECT * FROM sessions ${where} ORDER BY last_activity_at DESC LIMIT ?`)
+      .all(...params) as Array<Record<string, unknown>>;
+
+    return rows.map((row) => ({
+      id: String(row.id),
+      runtime: row.runtime as RuntimeKind,
+      externalId: String(row.external_id),
+      title: String(row.title),
+      preview: String(row.preview ?? ''),
+      workspacePath: (row.workspace_path as string | null) ?? null,
+      status: row.status as SessionStatus,
+      model: (row.model as string | null) ?? null,
+      gitBranch: (row.git_branch as string | null) ?? null,
+      stepCount: Number(row.step_count ?? 0),
+      tokensUsed: Number(row.tokens_used ?? 0),
+      lastActivityAt: String(row.last_activity_at),
+      lastUserInputAt: (row.last_user_input_at as string | null) ?? null,
+      linkedTaskId: (row.linked_task_id as string | null) ?? null,
+      sourceMeta: JSON.parse(String(row.source_meta_json || '{}')) as Record<string, unknown>,
+    }));
+  }
+
+  getDetail(sessionId: string): { session: AgentSession; recentTranscript: string[] } | null {
+    const row = this.appDb.db
+      .prepare('SELECT * FROM sessions WHERE id = ?')
+      .get(sessionId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+
+    const session: AgentSession = {
+      id: String(row.id),
+      runtime: row.runtime as RuntimeKind,
+      externalId: String(row.external_id),
+      title: String(row.title),
+      preview: String(row.preview ?? ''),
+      workspacePath: (row.workspace_path as string | null) ?? null,
+      status: row.status as SessionStatus,
+      model: (row.model as string | null) ?? null,
+      gitBranch: (row.git_branch as string | null) ?? null,
+      stepCount: Number(row.step_count ?? 0),
+      tokensUsed: Number(row.tokens_used ?? 0),
+      lastActivityAt: String(row.last_activity_at),
+      lastUserInputAt: (row.last_user_input_at as string | null) ?? null,
+      linkedTaskId: (row.linked_task_id as string | null) ?? null,
+      sourceMeta: JSON.parse(String(row.source_meta_json || '{}')) as Record<string, unknown>,
+    };
+
+    const recentTranscript: string[] = [];
+    const transcriptPath = session.sourceMeta.transcriptPath;
+    if (typeof transcriptPath === 'string' && fs.existsSync(transcriptPath)) {
+      const lines = readLogTail(transcriptPath, 50, 131_072);
+      for (const line of lines) {
+        if (!line.startsWith('{')) continue;
+        try {
+          const obj = JSON.parse(line) as {
+            role?: string;
+            source?: string;
+            type?: string;
+            content?: string;
+            text?: string;
+            created_at?: string;
+            tool_calls?: Array<{ name?: string; function?: { name?: string } }>;
+          };
+          const timeTag = obj.created_at
+            ? new Date(obj.created_at).toLocaleTimeString('zh-CN', { hour12: false })
+            : '';
+          if (obj.type === 'USER_INPUT' || obj.source === 'USER' || obj.role === 'user') {
+            const txt = cleanSnippet(String(obj.content || obj.text || ''), 280);
+            if (txt) recentTranscript.push(`[${timeTag} 你] ${txt}`);
+          } else if (obj.type === 'PLANNER_RESPONSE') {
+            const calls = (obj.tool_calls ?? [])
+              .map((c) => c.name || c.function?.name || '')
+              .filter(Boolean);
+            const txt = cleanSnippet(String(obj.content || obj.text || ''), 360);
+            if (txt) {
+              recentTranscript.push(`[${timeTag} 助手] ${txt}`);
+            } else if (calls.length > 0) {
+              recentTranscript.push(`[${timeTag} 工具] ${calls.join(', ')}`);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    return { session, recentTranscript: recentTranscript.slice(-16) };
+  }
+}

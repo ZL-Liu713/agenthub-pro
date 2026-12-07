@@ -1,0 +1,20 @@
+{
+  "name": "agenthub-pro",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/shared",
+    "packages/server",
+    "packages/web"
+  ],
+  "scripts": {
+    "build": "npm run build -w packages/shared && npm run build -w packages/server && npm run build -w packages/web",
+    "test": "npm run test -w packages/server",
+    "dev:server": "npm run dev -w packages/server",
+    "dev:web": "npm run dev -w packages/web",
+    "start": "npm run start -w packages/server",
+    "typecheck": "npm run build -w packages/shared && npm run typecheck -w packages/server && npm run typecheck -w packages/web",
+    "menubar:install": "bash packages/menubar/build.sh --install-launchd"
+  }
+}

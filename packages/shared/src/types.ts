@@ -1,0 +1,578 @@
+export type RuntimeKind = 'agy' | 'codex' | 'orca' | 'botmux' | 'cc-connect';
+
+export type RuntimeHealth = 'healthy' | 'busy' | 'degraded' | 'down' | 'unknown';
+
+export interface RuntimeSnapshot {
+  id: RuntimeKind;
+  name: string;
+  health: RuntimeHealth;
+  pid: number | null;
+  pids: number[];
+  uptimeSec: number | null;
+  cpuPercent: number | null;
+  memoryMb: number | null;
+  activeSessions: number;
+  recentErrors1h: number;
+  defaultModel: string | null;
+  version: string | null;
+  lastHeartbeatAt: string | null;
+  summary: string;
+  details: Record<string, unknown>;
+  checkedAt: string;
+}
+
+export type SessionStatus =
+  | 'running'
+  | 'waiting_input'
+  | 'stalled'
+  | 'errored'
+  | 'idle'
+  | 'completed';
+
+export interface AgentSession {
+  id: string;
+  runtime: RuntimeKind;
+  externalId: string;
+  title: string;
+  preview: string;
+  workspacePath: string | null;
+  status: SessionStatus;
+  model: string | null;
+  gitBranch: string | null;
+  stepCount: number;
+  tokensUsed: number;
+  lastActivityAt: string;
+  lastUserInputAt: string | null;
+  linkedTaskId: string | null;
+  sourceMeta: Record<string, unknown>;
+}
+
+export type TaskPriority = 'P0' | 'P1' | 'P2' | 'P3';
+
+export type TaskStatus =
+  | 'Backlog'
+  | 'Queued'
+  | 'Running'
+  | 'Stalled'
+  | 'Blocked'
+  | 'NeedsHuman'
+  | 'Done'
+  | 'Archived';
+
+export type TaskCategory =
+  | '工作开发'
+  | '线上运维'
+  | '学术科研'
+  | '研究分析'
+  | '个人效率';
+
+export type HealLevel = 'L0' | 'L1' | 'L2' | 'L3';
+
+export interface TaskRecord {
+  id: string;
+  title: string;
+  description: string;
+  priority: TaskPriority;
+  status: TaskStatus;
+  category: TaskCategory;
+  source: 'manual' | 'workstreams' | 'codex_goal' | 'radar';
+  sourceKey: string | null;
+  ownerAgent: RuntimeKind | null;
+  linkedSessionId: string | null;
+  workspacePath: string | null;
+  acceptanceCriteria: string;
+  slaTimeoutMin: number;
+  deadlineAt: string | null;
+  remindEnabled: boolean;
+  remindAt: string | null;
+  remindIntervalMin: number;
+  autoHealLevel: Exclude<HealLevel, 'L3'>;
+  escalationPolicy: 'auto' | 'human_only' | 'draft_for_colleague';
+  externalLinks: string[];
+  colleagueDraft: string | null;
+  lastProgressAt: string;
+  lastCheckedAt: string | null;
+  lastEscalatedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TaskEvent {
+  id: number;
+  taskId: string;
+  eventType:
+    | 'created'
+    | 'status_changed'
+    | 'progress'
+    | 'incident'
+    | 'heal_attempt'
+    | 'escalation'
+    | 'human_note';
+  message: string;
+  meta: Record<string, unknown>;
+  createdAt: string;
+}
+
+export type SkillSource =
+  | 'agy-plugin'
+  | 'agy-builtin'
+  | 'codex'
+  | 'agents-shared'
+  | 'botmux';
+
+export interface SkillAsset {
+  id: string;
+  name: string;
+  description: string;
+  source: SkillSource;
+  pluginName: string | null;
+  filePath: string;
+  contentHash: string;
+  modifiedAt: string;
+  usageCount30d: number;
+  lastUsedAt: string | null;
+  hasConflict: boolean;
+  conflictCount: number;
+}
+
+export interface McpServerAsset {
+  id: string;
+  name: string;
+  source: string;
+  command: string | null;
+  enabled: boolean;
+  status: 'configured' | 'running' | 'unknown';
+}
+
+export type IncidentType =
+  | 'daemon_down'
+  | 'session_stalled'
+  | 'error_loop'
+  | 'token_spike'
+  | 'auth_expired'
+  | 'context_high'
+  | 'task_sla_breach';
+
+export type HealActionStatus =
+  | 'executed'
+  | 'failed'
+  | 'pending_approval'
+  | 'approved'
+  | 'rejected'
+  | 'blocked_l3'
+  | 'circuit_open'
+  | 'skipped_kill_switch';
+
+export interface HealActionRecord {
+  id: string;
+  incidentType: IncidentType;
+  level: HealLevel;
+  targetType: 'runtime' | 'session' | 'task';
+  targetId: string;
+  targetName: string;
+  title: string;
+  reason: string;
+  actionKind: string;
+  proposedCommand: string | null;
+  status: HealActionStatus;
+  resultMessage: string | null;
+  attemptNumber: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type RadarCategory = 'model' | 'paper' | 'github';
+
+export interface RadarReport {
+  id: string;
+  weekKey: string;
+  generatedAt: string;
+  summary: string;
+  sourceStatus: Record<string, string>;
+  itemCount: number;
+  pushedToFeishuAt: string | null;
+}
+
+export interface RadarItem {
+  id: string;
+  reportId: string;
+  category: RadarCategory;
+  externalKey: string;
+  title: string;
+  url: string;
+  summary: string;
+  whyRelevant: string;
+  painPointSolved: string | null;
+  adoptionCost: 'low' | 'medium' | 'high';
+  score: number;
+  metrics: Record<string, unknown>;
+  status: 'new' | 'converted_task' | 'installed' | 'ignored';
+  convertedTaskId: string | null;
+  createdAt: string;
+}
+
+export interface PlatformSettings {
+  killSwitch: boolean;
+  watchdogIntervalSec: number;
+  slaCheckIntervalSec: number;
+  stalledSessionThresholdMin: number;
+  defaultSlaTimeoutMin: number;
+  maxL1RetriesPerHour: number;
+  dndEnabled: boolean;
+  dndStartHour: number;
+  dndEndHour: number;
+  p0BypassDnd: boolean;
+  cooldownMinP0: number;
+  cooldownMinP1: number;
+  cooldownMinP2: number;
+  notifyMacOs: boolean;
+  notifyBotmuxFeishu: boolean;
+  notifyOnSessionComplete: boolean;
+  notifyOnWaitingInput: boolean;
+  notifyOnDaemonDown: boolean;
+  notifyOnTokenSpike: boolean;
+  tokenSpikeThreshold10m: number;
+  dailyDigestEnabled: boolean;
+  dailyDigestHour: number;
+  dailyDigestMinute: number;
+  botmuxBotName: string;
+  feishuReceiveId: string;
+  feishuReceiveIdType: 'open_id' | 'email' | 'user_id';
+  radarScheduleCron: string;
+  radarTopics: string[];
+  dailyLlmBudgetCalls: number;
+}
+
+export interface OverviewStats {
+  runtimesOnline: number;
+  runtimesTotal: number;
+  sessionsRunning: number;
+  sessionsTotal: number;
+  waitingForYou: number;
+  deliveredToday: number;
+  servicesDown: number;
+  tasksActive: number;
+  tasksOverdueOrBlocked: number;
+  tasksNeedsHuman: number;
+  healsExecuted7d: number;
+  diagnosticsLogged7d: number;
+  pendingApprovals: number;
+  skillsTotal: number;
+  skillsConflicts: number;
+  killSwitch: boolean;
+  lastWatchdogRunAt: string | null;
+}
+
+export type InboxBucket = 'p0_alert' | 'p1_waiting' | 'p2_delivered' | 'p3_running';
+
+export type InboxItemKind =
+  | 'daemon_down'
+  | 'token_spike'
+  | 'error_loop'
+  | 'l2_approval'
+  | 'session_waiting'
+  | 'session_stalled'
+  | 'task_human'
+  | 'session_completed'
+  | 'session_running'
+  | 'task_run';
+
+export interface InboxActionItem {
+  id: string;
+  bucket: InboxBucket;
+  kind: InboxItemKind;
+  priority: TaskPriority;
+  runtime: RuntimeKind | 'system';
+  title: string;
+  summary: string;
+  workspacePath: string | null;
+  repoName: string | null;
+  gitBranch: string | null;
+  gitChangeSummary: string | null;
+  model: string | null;
+  tokensUsed: number;
+  timestamp: string;
+  durationSec: number | null;
+  sessionId?: string;
+  taskId?: string;
+  healActionId?: string;
+  runId?: string;
+  resumeCommand?: string | null;
+  openApp?: 'Terminal' | 'Orca' | 'Feishu' | 'Finder' | null;
+  acked: boolean;
+}
+
+export interface InboxRuntimePill {
+  id: RuntimeKind;
+  name: string;
+  health: RuntimeHealth;
+  runningSessions: number;
+  recentErrors1h: number;
+  summary: string;
+}
+
+export interface ActionInboxSnapshot {
+  generatedAt: string;
+  kpis: {
+    waitingForYou: number;
+    runningNow: number;
+    deliveredToday: number;
+    commitsToday: number;
+    servicesDown: number;
+    realHeals7d: number;
+    todayTokens: number;
+    cacheHitRate30d: number;
+  };
+  runtimes: InboxRuntimePill[];
+  items: InboxActionItem[];
+  ackedCount: number;
+  lastWatchdogRunAt: string | null;
+  lastDigestPushedDate: string | null;
+  lastDigestPushedAt: string | null;
+  killSwitch: boolean;
+}
+
+export interface DailyDigestRepoCommit {
+  repoName: string;
+  repoPath: string;
+  branch: string;
+  commitsToday: number;
+  latestCommits: Array<{ hash: string; subject: string; time: string }>;
+  dirtyFiles: number;
+}
+
+export interface DailyDigestSessionItem {
+  id: string;
+  runtime: RuntimeKind;
+  title: string;
+  status: SessionStatus;
+  conclusion: string;
+  workspacePath: string | null;
+  tokensUsed: number;
+  lastActivityAt: string;
+}
+
+export interface DailyDigestReport {
+  date: string;
+  generatedAt: string;
+  pushedAt: string | null;
+  headline: string;
+  metrics: {
+    activeSessionsToday: number;
+    completedSessionsToday: number;
+    commitsToday: number;
+    reposTouched: number;
+    tasksDoneToday: number;
+    pendingHumanCount: number;
+    servicesDownCount: number;
+    realHealsToday: number;
+    todayTokens: number;
+    todayEstimatedCostUsd: number;
+    cacheHitRate30d: number;
+  };
+  byRuntime: Array<{
+    runtime: RuntimeKind;
+    sessions: number;
+    completed: number;
+    tokens: number;
+  }>;
+  repoActivity: DailyDigestRepoCommit[];
+  highlights: DailyDigestSessionItem[];
+  unresolved: Array<{
+    kind: string;
+    title: string;
+    reason: string;
+    runtime: string;
+  }>;
+  topTokenSessions: Array<{
+    id: string;
+    runtime: string;
+    title: string;
+    tokens: number;
+    model: string;
+  }>;
+  markdownBody: string;
+}
+
+export interface UsageDailyPoint {
+  date: string; // YYYY-MM-DD (Asia/Shanghai)
+  totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  agyTokens: number;
+  botmuxTokens: number;
+  codexTokens: number;
+  turns: number;
+  estimatedCostUsd: number;
+}
+
+export interface UsageModelBreakdown {
+  model: string;
+  runtime: 'agy' | 'botmux' | 'codex';
+  sessions: number;
+  turns: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface UsageRuntimeBreakdown {
+  runtime: 'agy' | 'botmux' | 'codex';
+  label: string;
+  sessions: number;
+  turns: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  totalTokens: number;
+  cacheHitRate: number;
+  todayTokens: number;
+  last7dTokens: number;
+  estimatedCostUsd30d: number;
+}
+
+export interface UsageTopSession {
+  id: string;
+  runtime: 'agy' | 'botmux' | 'codex';
+  title: string;
+  model: string;
+  totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  turns: number;
+  lastActivityAt: string;
+}
+
+export interface UsageSummary {
+  generatedAt: string;
+  timezone: string;
+  todayTokens: number;
+  todayTurns: number;
+  todayEstimatedCostUsd: number;
+  last7dTokens: number;
+  last7dEstimatedCostUsd: number;
+  last30dTokens: number;
+  last30dEstimatedCostUsd: number;
+  allTimeTokens: number;
+  cacheHitRate30d: number;
+  dailyBudgetTokens: number;
+  dailySeries: UsageDailyPoint[];
+  byRuntime: UsageRuntimeBreakdown[];
+  byModel: UsageModelBreakdown[];
+  topSessions: UsageTopSession[];
+  dedupedBotmuxAgySessions: number;
+}
+
+export type TaskRunPermission = 'read-only' | 'workspace-write';
+
+export type TaskRunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+
+export interface TaskRunRecord {
+  id: string;
+  taskId: string;
+  taskTitle: string;
+  runtime: 'agy' | 'codex';
+  workspacePath: string;
+  permissionMode: TaskRunPermission;
+  prompt: string;
+  status: TaskRunStatus;
+  pid: number | null;
+  exitCode: number | null;
+  outputSummary: string;
+  logTail: string;
+  notifyOnComplete: boolean;
+  startedAt: string;
+  finishedAt: string | null;
+  durationMs: number | null;
+  createdAt: string;
+}
+
+export interface AgentGraphNode {
+  id: string;
+  label: string;
+  sublabel: string;
+  kind: 'hub' | 'runtime' | 'subagent' | 'cloud';
+  health: RuntimeHealth;
+  activeSessions: number;
+  runningDispatches: number;
+  todayTokens: number;
+  cpuPercent: number;
+  memoryMb: number;
+  summary: string;
+}
+
+export interface AgentInteractionEdge {
+  id: string;
+  source: string;
+  target: string;
+  label: string;
+  kind: 'orchestrate' | 'delegate' | 'spawn' | 'sync' | 'notify';
+  active: boolean;
+  intensity: number; // 1..3
+  metricText: string;
+}
+
+export interface AgentTrajectoryStep {
+  id: string;
+  label: string;
+  status: 'done' | 'active' | 'failed' | 'pending';
+  timestamp: string | null;
+  detail: string;
+}
+
+export interface AgentTaskTrajectory {
+  id: string;
+  runtime: string;
+  title: string;
+  sourceKind: 'dispatch_run' | 'task' | 'session';
+  status: string;
+  model: string | null;
+  workspacePath: string | null;
+  startedAt: string;
+  updatedAt: string;
+  durationSec: number | null;
+  tokensUsed: number;
+  steps: AgentTrajectoryStep[];
+  outputPreview: string;
+  runId?: string;
+}
+
+export interface TelemetryPoint {
+  ts: string;
+  cpuTotal: number;
+  memTotalMb: number;
+  activeSessions: number;
+  runningDispatches: number;
+}
+
+export interface TopologySnapshot {
+  generatedAt: string;
+  nodes: AgentGraphNode[];
+  edges: AgentInteractionEdge[];
+  trajectories: AgentTaskTrajectory[];
+  telemetryHistory: TelemetryPoint[];
+  codexSpawnEdgesTotal: number;
+}
+
+export const ALLOWED_TASK_TRANSITIONS: Record<TaskStatus, TaskStatus[]> = {
+  Backlog: ['Queued', 'Running', 'NeedsHuman', 'Done', 'Archived'],
+  Queued: ['Backlog', 'Running', 'Blocked', 'NeedsHuman', 'Done', 'Archived'],
+  Running: ['Stalled', 'Blocked', 'NeedsHuman', 'Done', 'Queued', 'Archived'],
+  Stalled: ['Running', 'Blocked', 'NeedsHuman', 'Done', 'Archived'],
+  Blocked: ['Running', 'Queued', 'NeedsHuman', 'Done', 'Archived'],
+  NeedsHuman: ['Running', 'Queued', 'Blocked', 'Done', 'Archived'],
+  Done: ['Archived', 'Running', 'Backlog'],
+  Archived: ['Backlog'],
+};
+
+export const L3_FORBIDDEN_ACTION_PATTERNS: RegExp[] = [
+  /git\s+push\s+.*(--force|-f)/i,
+  /rm\s+-rf\s+(\/|~|\$HOME|\/Users\/[^/\s]+\/?(\s|$)|\/home\/[^/\s]+\/?(\s|$))/i,
+  /\b(kubectl\s+delete\s+namespace|terraform\s+destroy|helm\s+uninstall\s+.*prod|drop\s+(database|table))\b/i,
+  /\.codex\/.*\.sqlite/i,
+  /auto_message_colleague|send_group_chat_urge/i,
+];

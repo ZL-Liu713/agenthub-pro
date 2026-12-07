@@ -1,0 +1,823 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { createDatabase } from '../src/db/database.js';
+import { RuntimeRegistryService } from '../src/adapters/runtimeAdapters.js';
+import { SessionService } from '../src/services/sessionService.js';
+import { SkillCatalogService } from '../src/services/skillService.js';
+import { TaskService } from '../src/services/taskService.js';
+import { NotificationService } from '../src/services/notificationService.js';
+import { WatchdogService, isL3Forbidden } from '../src/services/watchdogService.js';
+import { RadarService } from '../src/services/radarService.js';
+import { UsageService } from '../src/services/usageService.js';
+import { TaskRunnerService } from '../src/services/taskRunnerService.js';
+import { InboxDigestService } from '../src/services/inboxDigestService.js';
+import { isReplyAskingForInput } from '../src/services/sessionService.js';
+import { countRecentErrorLines } from '../src/utils/exec.js';
+import { EventEmitter } from 'node:events';
+import type { ChildProcess } from 'node:child_process';
+
+function makeTempHome(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'agenthub-test-'));
+}
+
+describe('TaskService state machine & colleague draft safety', () => {
+  it('enforces valid transitions and generates colleague draft without external send', () => {
+    const appDb = createDatabase(':memory:');
+    const tasks = new TaskService(appDb, makeTempHome());
+    const created = tasks.create({
+      title: '核对昨日任务执行日志',
+      priority: 'P0',
+      slaTimeoutMin: 30,
+      escalationPolicy: 'draft_for_colleague',
+    });
+    expect(created.status).toBe('Backlog');
+
+    const running = tasks.update(created.id, { status: 'Running' });
+    expect(running.status).toBe('Running');
+
+    // Invalid transition Done -> Blocked without forceTransition
+    tasks.update(created.id, { status: 'Done' });
+    expect(() => tasks.update(created.id, { status: 'Blocked' })).toThrow(/Invalid task transition/);
+
+    const withDraft = tasks.generateColleagueDraft(created.id, '张三');
+    expect(withDraft.colleagueDraft).toContain('Hi 张三');
+    expect(withDraft.colleagueDraft).toContain('核对昨日任务执行日志');
+    appDb.close();
+  });
+});
+
+describe('NotificationService cooldown, DND & Botmux Feishu reuse', () => {
+  it('suppresses duplicate alerts in cooldown, respects DND (with P0 bypass), and never logs secrets', async () => {
+    const tmpHome = makeTempHome();
+    fs.mkdirSync(path.join(tmpHome, '.botmux'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpHome, '.botmux', 'bots.json'),
+      JSON.stringify([
+        {
+          name: 'demo-bot',
+          larkAppId: 'cli_demo_app_id',
+          larkAppSecret: 'SUPER_SECRET_SHOULD_NEVER_BE_LOGGED',
+          allowedUsers: ['alice@example.com'],
+        },
+      ])
+    );
+
+    const appDb = createDatabase(':memory:');
+    appDb.updateSettings({
+      notifyMacOs: false,
+      notifyBotmuxFeishu: true,
+      dndEnabled: true,
+      dndStartHour: 23,
+      dndEndHour: 8,
+      p0BypassDnd: true,
+      cooldownMinP1: 60,
+    });
+
+    const mockFetch = vi.fn(async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes('tenant_access_token')) {
+        return new Response(
+          JSON.stringify({ code: 0, tenant_access_token: 'tok_secret_value', expire: 7200 })
+        );
+      }
+      return new Response(JSON.stringify({ code: 0, msg: 'ok' }));
+    }) as unknown as typeof fetch;
+
+    const notifier = new NotificationService(appDb, tmpHome, mockFetch);
+
+    // 1. Daytime P1 sends via Botmux Feishu
+    const daytime = new Date('2026-12-03T14:00:00');
+    const r1 = await notifier.notify(
+      { dedupKey: 'task:1', priority: 'P1', title: '测试超时', body: '内容' },
+      daytime
+    );
+    expect(r1.deduped).toBe(false);
+    expect(r1.channels.botmuxFeishu.ok).toBe(true);
+
+    // 2. Repeat within cooldown is deduped
+    const r2 = await notifier.notify(
+      { dedupKey: 'task:1', priority: 'P1', title: '测试超时', body: '内容' },
+      daytime
+    );
+    expect(r2.deduped).toBe(true);
+
+    // 3. Nighttime P1 is DND suppressed; P0 bypasses DND
+    const nighttime = new Date('2026-12-03T23:30:00');
+    const r3 = await notifier.notify(
+      { dedupKey: 'task:2', priority: 'P1', title: '夜间P1', body: '静默' },
+      nighttime
+    );
+    expect(r3.dndSuppressed).toBe(true);
+
+    const r4 = await notifier.notify(
+      { dedupKey: 'task:p0', priority: 'P0', title: '夜间P0', body: '穿透' },
+      nighttime
+    );
+    expect(r4.dndSuppressed).toBe(false);
+    expect(r4.channels.botmuxFeishu.ok).toBe(true);
+
+    // Verify secrets never appear in notification_log
+    const logs = JSON.stringify(notifier.listRecentLogs(50));
+    expect(logs).not.toContain('SUPER_SECRET_SHOULD_NEVER_BE_LOGGED');
+    expect(logs).not.toContain('tok_secret_value');
+
+    appDb.close();
+  });
+});
+
+describe('WatchdogService L0-L3 boundaries, circuit breaker, Kill Switch & SLA escalation', () => {
+  it('blocks L3, trips L1 circuit breaker after 3 attempts, honors Kill Switch and L2 approval', async () => {
+    const tmpHome = makeTempHome();
+    const appDb = createDatabase(':memory:');
+    appDb.updateSettings({ notifyMacOs: false, notifyBotmuxFeishu: false, maxL1RetriesPerHour: 3 });
+
+    const runtimes = new RuntimeRegistryService(appDb, []);
+    const sessions = new SessionService(appDb, tmpHome);
+    const tasks = new TaskService(appDb, tmpHome);
+    const notifier = new NotificationService(appDb, tmpHome);
+
+    let execCalls = 0;
+    let shouldFail = true;
+    const watchdog = new WatchdogService(appDb, runtimes, sessions, tasks, notifier, {
+      homeDir: tmpHome,
+      executor: async (kind) => {
+        execCalls += 1;
+        return shouldFail
+          ? { ok: false, output: `failed:${kind}` }
+          : { ok: true, output: `ok:${kind}` };
+      },
+    });
+
+    // 1. L3 forbidden check
+    expect(isL3Forbidden('deploy', 'terraform destroy -auto-approve')).toBe(true);
+    expect(isL3Forbidden('cleanup', 'rm -rf /Users/alice')).toBe(true);
+    expect(isL3Forbidden('push', 'git push --force origin main')).toBe(true);
+    const l3Act = await watchdog.dispatchAction({
+      incidentType: 'error_loop',
+      level: 'L1', // even if caller tries L1, pattern must block as L3!
+      targetType: 'runtime',
+      targetId: 'codex',
+      targetName: 'Codex',
+      title: '危险写库',
+      reason: 'test',
+      actionKind: 'mutate',
+      proposedCommand: 'sqlite3 ~/.codex/state_5.sqlite "DELETE FROM threads"',
+    });
+    expect(l3Act.status).toBe('blocked_l3');
+    expect(l3Act.level).toBe('L3');
+    expect(execCalls).toBe(0);
+
+    // 2. L1 retries up to 3, 4th trips circuit_open
+    for (let i = 0; i < 3; i += 1) {
+      const a = await watchdog.dispatchAction({
+        incidentType: 'daemon_down',
+        level: 'L1',
+        targetType: 'runtime',
+        targetId: 'cc-connect',
+        targetName: 'cc-connect',
+        title: '重启 cc-connect',
+        reason: 'down',
+        actionKind: 'restart_cc_connect',
+        proposedCommand: 'launchctl kickstart',
+      });
+      expect(a.status).toBe('failed');
+    }
+    const fourth = await watchdog.dispatchAction({
+      incidentType: 'daemon_down',
+      level: 'L1',
+      targetType: 'runtime',
+      targetId: 'cc-connect',
+      targetName: 'cc-connect',
+      title: '重启 cc-connect',
+      reason: 'down',
+      actionKind: 'restart_cc_connect',
+      proposedCommand: 'launchctl kickstart',
+    });
+    expect(fourth.status).toBe('circuit_open');
+    expect(execCalls).toBe(3);
+
+    // 3. L2 approval flow
+    shouldFail = false;
+    const l2 = await watchdog.dispatchAction({
+      incidentType: 'error_loop',
+      level: 'L2',
+      targetType: 'task',
+      targetId: 't_1',
+      targetName: '修复测试任务',
+      title: '切换模型重试',
+      reason: 'continuous error',
+      actionKind: 'probe_stalled_session',
+      proposedCommand: null,
+    });
+    expect(l2.status).toBe('pending_approval');
+    const approved = await watchdog.approveAction(l2.id);
+    expect(approved.status).toBe('approved');
+    expect(execCalls).toBe(4);
+
+    // 4. Kill Switch blocks L1 execution
+    appDb.updateSettings({ killSwitch: true });
+    const skipped = await watchdog.dispatchAction({
+      incidentType: 'daemon_down',
+      level: 'L1',
+      targetType: 'runtime',
+      targetId: 'botmux',
+      targetName: 'Botmux',
+      title: '重启 Botmux',
+      reason: 'down',
+      actionKind: 'restart_botmux',
+      proposedCommand: 'botmux restart',
+    });
+    expect(skipped.status).toBe('skipped_kill_switch');
+    expect(execCalls).toBe(4);
+
+    // 5. Task manual reminder schedule (turn Kill Switch off)
+    appDb.updateSettings({ killSwitch: false });
+
+    // Unscheduled task NEVER fires automatically
+    const unscheduled = tasks.create({
+      title: '未设定提醒时间的任务',
+      priority: 'P0',
+      status: 'Running',
+      ownerAgent: 'agy',
+    });
+    const noFire = await watchdog.checkTaskSlaAndEscalate(unscheduled, Date.now() + 10 * 3600_000);
+    expect(noFire).toBeNull();
+
+    // One-shot scheduled task fires once when due and auto-disables
+    const oneShotDue = new Date(Date.now() - 60_000).toISOString();
+    const scheduledOnce = tasks.create({
+      title: '手动单次提醒任务',
+      priority: 'P0',
+      status: 'Running',
+      ownerAgent: 'agy',
+      remindEnabled: true,
+      remindAt: oneShotDue,
+      remindIntervalMin: 0,
+    });
+    const firedOnce = await watchdog.checkTaskSlaAndEscalate(scheduledOnce, Date.now());
+    expect(firedOnce).not.toBeNull();
+    expect(tasks.getById(scheduledOnce.id)?.remindEnabled).toBe(false);
+    expect(tasks.getById(scheduledOnce.id)?.remindAt).toBeNull();
+
+    // Repeating task advances remindAt by remindIntervalMin instead of spamming
+    const repeating = tasks.create({
+      title: '每2小时重复提醒任务',
+      priority: 'P1',
+      status: 'Queued',
+      remindEnabled: true,
+      remindAt: oneShotDue,
+      remindIntervalMin: 120,
+    });
+    const nowMs = Date.now();
+    const firedRep = await watchdog.checkTaskSlaAndEscalate(repeating, nowMs);
+    expect(firedRep).not.toBeNull();
+    const updatedRep = tasks.getById(repeating.id)!;
+    expect(updatedRep.remindEnabled).toBe(true);
+    expect(new Date(updatedRep.remindAt!).getTime()).toBeGreaterThanOrEqual(nowMs + 119 * 60_000);
+
+    appDb.close();
+  });
+});
+
+describe('RadarService local diff filter & task conversion', () => {
+  it('filters out already installed repos/skills and converts new items to tasks', async () => {
+    const tmpHome = makeTempHome();
+    fs.mkdirSync(path.join(tmpHome, 'projects', 'already-installed-tool'), { recursive: true });
+    fs.mkdirSync(path.join(tmpHome, '.codex'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpHome, '.codex', 'models_cache.json'),
+      JSON.stringify({ models: [{ slug: 'existing-model-v1' }] })
+    );
+
+    const appDb = createDatabase(':memory:');
+    const skills = new SkillCatalogService(appDb, tmpHome);
+    const tasks = new TaskService(appDb, tmpHome);
+    const notifier = new NotificationService(appDb, tmpHome);
+
+    const mockFetch = vi.fn(async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes('huggingface.co/api/models')) {
+        return new Response(
+          JSON.stringify([
+            { id: 'org/existing-model-v1', pipeline_tag: 'text-generation', likes: 999 },
+            { id: 'org/new-vlm-guard-7b', pipeline_tag: 'image-text-to-text', likes: 420, downloads: 50000 },
+          ])
+        );
+      }
+      if (u.includes('huggingface.co/api/daily_papers')) {
+        return new Response(
+          JSON.stringify([
+            {
+              paper: {
+                id: '2612.00001',
+                title: 'Dynamic Rule Adaptation for Multimodal VLM Safety Moderation under Drift',
+                summary: 'A multimodal VLM safety guardrail against strategic distribution shift.',
+                upvotes: 88,
+              },
+            },
+          ])
+        );
+      }
+      return new Response(JSON.stringify({ items: [] }));
+    }) as unknown as typeof fetch;
+
+    const radar = new RadarService(appDb, skills, tasks, notifier, {
+      homeDir: tmpHome,
+      fetchImpl: mockFetch,
+      execGh: async () => ({
+        ok: true,
+        stdout: JSON.stringify({
+          items: [
+            {
+              full_name: 'someone/already-installed-tool',
+              name: 'already-installed-tool',
+              html_url: 'https://github.com/someone/already-installed-tool',
+              description: 'Already installed locally',
+              stargazers_count: 5000,
+            },
+            {
+              full_name: 'awesome/new-mcp-debugger',
+              name: 'new-mcp-debugger',
+              html_url: 'https://github.com/awesome/new-mcp-debugger',
+              description: 'Fast MCP server debugger CLI for local agents',
+              stargazers_count: 1800,
+              language: 'TypeScript',
+              topics: ['mcp-server'],
+            },
+          ],
+        }),
+      }),
+    });
+
+    const scan = await radar.runWeeklyScan();
+    const titles = scan.items.map((i) => i.title);
+    expect(titles).not.toContain('org/existing-model-v1');
+    expect(titles).not.toContain('someone/already-installed-tool');
+    expect(titles).toContain('org/new-vlm-guard-7b');
+    expect(titles).toContain('awesome/new-mcp-debugger');
+    expect(scan.items.some((i) => i.category === 'paper')).toBe(true);
+
+    // Convert GitHub item to task
+    const ghItem = scan.items.find((i) => i.category === 'github')!;
+    const converted = radar.convertItemToTask(ghItem.id);
+    expect(converted.item.status).toBe('converted_task');
+    expect(converted.task.source).toBe('radar');
+
+    // Ignore item adds to blacklist so next scan excludes it
+    const modelItem = scan.items.find((i) => i.category === 'model')!;
+    radar.updateItemStatus(modelItem.id, 'ignored');
+    const scan2 = await radar.runWeeklyScan();
+    expect(scan2.items.map((i) => i.title)).not.toContain('org/new-vlm-guard-7b');
+
+    appDb.close();
+  });
+});
+
+describe('UsageService multi-runtime aggregation & Botmux-AGY deduplication', () => {
+  it('aggregates AGY + Botmux tokens accurately without double counting overlapping cliSessionId', () => {
+    const tmpHome = makeTempHome();
+    const todayIso = new Date().toISOString();
+
+    // Botmux usage referencing cliSessionId = "shared-conv-1"
+    const botmuxDir = path.join(tmpHome, '.botmux', 'usage');
+    fs.mkdirSync(botmuxDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(botmuxDir, 'usage-2026-12-04.jsonl'),
+      JSON.stringify({
+        ts: todayIso,
+        sessionId: 'bmx-1',
+        cliSessionId: 'shared-conv-1',
+        title: 'Botmux 托管会话',
+        model: 'gemini-4-neon',
+        inputTokens: 1000,
+        outputTokens: 500,
+        cacheReadTokens: 8500,
+      }) + '\n'
+    );
+
+    // AGY brain has BOTH "shared-conv-1" (must be deduped!) and "direct-conv-2"
+    const sharedDir = path.join(
+      tmpHome,
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      'shared-conv-1',
+      '.system_generated',
+      'logs'
+    );
+    const directDir = path.join(
+      tmpHome,
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      'direct-conv-2',
+      '.system_generated',
+      'logs'
+    );
+    fs.mkdirSync(sharedDir, { recursive: true });
+    fs.mkdirSync(directDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sharedDir, 'transcript.jsonl'),
+      JSON.stringify({
+        created_at: todayIso,
+        model: 'gemini-4-neon',
+        input_tokens: 1000,
+        output_tokens: 500,
+        cache_read_tokens: 8500,
+      }) + '\n'
+    );
+    fs.writeFileSync(
+      path.join(directDir, 'transcript.jsonl'),
+      JSON.stringify({
+        created_at: todayIso,
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 2000,
+        outputTokens: 0,
+        output_tokens: 1000,
+        cache_read_tokens: 7000,
+      }) + '\n'
+    );
+
+    const usage = new UsageService(tmpHome).getSummary({ forceRefresh: true });
+    // Total should be 10000 (botmux) + 10000 (agy direct) = 20000 (NOT 30000!)
+    expect(usage.dedupedBotmuxAgySessions).toBe(1);
+    expect(usage.todayTokens).toBe(20000);
+    expect(usage.allTimeTokens).toBe(20000);
+    expect(usage.byRuntime.find((r) => r.runtime === 'botmux')?.totalTokens).toBe(10000);
+    expect(usage.byRuntime.find((r) => r.runtime === 'agy')?.totalTokens).toBe(10000);
+    expect(usage.cacheHitRate30d).toBeGreaterThan(80);
+  });
+});
+
+describe('TaskRunnerService dispatch, L3 safety guard, and completion flow', () => {
+  it('blocks L3 prompts and completes safe runs while transitioning task to Done', async () => {
+    const tmpHome = makeTempHome();
+    const appDb = createDatabase(':memory:');
+    appDb.updateSettings({ notifyMacOs: false, notifyBotmuxFeishu: false });
+    const tasks = new TaskService(appDb, tmpHome);
+    const notifier = new NotificationService(appDb, tmpHome);
+
+    const runner = new TaskRunnerService(appDb, tasks, notifier, {
+      spawner: () => {
+        const fake = new EventEmitter() as unknown as ChildProcess;
+        (fake as unknown as { pid: number }).pid = 42424;
+        const stdout = new EventEmitter();
+        const stderr = new EventEmitter();
+        (fake as unknown as { stdout: EventEmitter; stderr: EventEmitter }).stdout = stdout;
+        (fake as unknown as { stdout: EventEmitter; stderr: EventEmitter }).stderr = stderr;
+        (fake as unknown as { kill: () => boolean }).kill = () => true;
+        setTimeout(() => {
+          stdout.emit('data', Buffer.from('Task executed successfully with summary output'));
+          fake.emit('close', 0);
+        }, 20);
+        return fake;
+      },
+    });
+
+    // L3 prompt blocked
+    expect(() =>
+      runner.dispatch({
+        runtime: 'agy',
+        workspacePath: tmpHome,
+        prompt: '请运行 git push --force origin main',
+      })
+    ).toThrow(/L3/);
+
+    // Safe read-only dispatch executes and marks task Done
+    const run = runner.dispatch({
+      title: '只读调研演示',
+      runtime: 'agy',
+      workspacePath: tmpHome,
+      permissionMode: 'read-only',
+      prompt: '检查项目目录并输出总结',
+      notifyOnComplete: false,
+    });
+    expect(run.status).toBe('running');
+    expect(run.pid).toBe(42424);
+
+    await new Promise((r) => setTimeout(r, 80));
+    const finished = runner.getRun(run.id)!;
+    expect(finished.status).toBe('completed');
+    expect(finished.outputSummary).toContain('Task executed successfully');
+    expect(tasks.getById(run.taskId)?.status).toBe('Done');
+    appDb.close();
+  });
+});
+
+describe('SkillCatalogService disabled plugins & conflict classification', () => {
+  it('skips disabled plugins, ignores identical cross-runtime mirrors, and flags real drift or same-runtime duplicates', () => {
+    const tmpHome = makeTempHome();
+    const writeSkill = (relDir: string, name: string, body: string) => {
+      const dir = path.join(tmpHome, relDir, name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'SKILL.md'),
+        `---\nname: ${name}\ndescription: desc for ${name}\n---\n${body}\n`
+      );
+    };
+
+    // Disable legacy plugin in ~/.gemini/config/config.json
+    fs.mkdirSync(path.join(tmpHome, '.gemini', 'config'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpHome, '.gemini', 'config', 'config.json'),
+      JSON.stringify({
+        plugins: {
+          'codex-workflow': { enabled: true },
+          'migrated-settings': { enabled: false },
+        },
+      })
+    );
+
+    // 1. Disabled plugin skill must be ignored
+    writeSkill('.gemini/config/plugins/migrated-settings/skills', 'mirror-skill', 'SAME_CONTENT');
+    writeSkill('.gemini/config/plugins/migrated-settings/skills', 'disabled-only', 'DISABLED_ONLY');
+
+    // 2. Benign cross-runtime mirror (enabled agy-plugin + codex with identical content) -> NOT conflict
+    writeSkill('.gemini/config/plugins/codex-workflow/skills', 'mirror-skill', 'SAME_CONTENT');
+    writeSkill('.codex/skills', 'mirror-skill', 'SAME_CONTENT');
+
+    // 3. True version drift across runtimes (different hashes) -> conflict
+    writeSkill('.gemini/config/plugins/codex-workflow/skills', 'drifted-skill', 'OLD_VERSION');
+    writeSkill('.codex/skills', 'drifted-skill', 'NEW_VERSION');
+
+    // 4. Same-runtime AGY duplicate load (agy-plugin + agents-shared, same hash) -> conflict
+    writeSkill('.gemini/config/plugins/codex-workflow/skills', 'agy-dup-skill', 'DUP_CONTENT');
+    writeSkill('.agents/skills', 'agy-dup-skill', 'DUP_CONTENT');
+
+    const appDb = createDatabase(':memory:');
+    const catalog = new SkillCatalogService(appDb, tmpHome);
+    const { skills } = catalog.scanAll();
+
+    // Disabled plugin entries excluded
+    expect(skills.some((s) => s.pluginName === 'migrated-settings')).toBe(false);
+    expect(skills.some((s) => s.name === 'disabled-only')).toBe(false);
+
+    // Cross-runtime identical mirror is NOT flagged as conflict
+    const mirrors = skills.filter((s) => s.name === 'mirror-skill');
+    expect(mirrors.length).toBe(2);
+    expect(mirrors.every((s) => !s.hasConflict && s.conflictCount === 0)).toBe(true);
+
+    // Version drift IS flagged
+    const drifted = skills.filter((s) => s.name === 'drifted-skill');
+    expect(drifted.length).toBe(2);
+    expect(drifted.every((s) => s.hasConflict && s.conflictCount === 2)).toBe(true);
+    expect(drifted[0].description).toContain('[内容存在版本差异]');
+
+    // Same-runtime AGY duplicate IS flagged
+    const agyDups = skills.filter((s) => s.name === 'agy-dup-skill');
+    expect(agyDups.length).toBe(2);
+    expect(agyDups.every((s) => s.hasConflict && s.conflictCount === 2)).toBe(true);
+    expect(agyDups[0].description).toContain('[同运行时重复加载]');
+
+    appDb.close();
+  });
+});
+
+describe('Plan A: log error filtering, question detection, silent watchdog baseline & daily digest', () => {
+  it('filters stale logs, logfmt WARN lines containing error=, and benign MCP shutdown lines', () => {
+    const now = new Date('2026-12-06T16:30:00+08:00');
+    const nowMs = now.getTime();
+    const lines = [
+      // Stale WARN with error= field (cc-connect false alarm)
+      'time=2026-12-06T13:14:39.820+08:00 level=WARN msg="weixin: getUpdates failed" error="dial tcp timeout"',
+      // Recent WARN with error= field -> still WARN, NOT ERROR
+      'time=2026-12-06T16:20:00.000+08:00 level=WARN msg="retry" error="temporary"',
+      // Recent real logfmt ERROR -> MUST count
+      'time=2026-12-06T16:22:00.000+08:00 level=ERROR msg="handler crashed" error="nil pointer"',
+      // Stale glog E line (>1h ago) -> ignore
+      'E1206 14:10:00.100000 123 server.go:10] old error',
+      // Benign AGY shutdown MCP termination -> ignore
+      'E1206 16:25:39.700398 2030 mcp_manager.go:1683] Failed to close MCP instance "ctx": signal: terminated',
+      // Recent real glog E line -> MUST count
+      'E1206 16:28:12.000000 2030 api.go:99] upstream 500 failure',
+      // Recent glog I line -> ignore
+      'I1206 16:29:00.000000 2030 info.go:1] ok',
+    ];
+    expect(countRecentErrorLines(lines, 60, nowMs)).toBe(2);
+  });
+
+  it('detects direct questions while ignoring completed reports and URL query strings', () => {
+    expect(isReplyAskingForInput('已完成排查，需要我直接帮你重启服务吗？')).toBe(true);
+    expect(isReplyAskingForInput('请确认是否继续部署到线上环境')).toBe(true);
+    expect(isReplyAskingForInput('已完成全部修复，单测 12/12 通过，stderr 为 0 行。')).toBe(false);
+    expect(isReplyAskingForInput('查看文档：https://example.com/view?id=123')).toBe(false);
+  });
+
+  it('seeds silent baseline, writes zero L0 probe noise, notifies only on live transitions, and pushes digest once/day', async () => {
+    const tmpHome = makeTempHome();
+    const appDb = createDatabase(':memory:');
+    appDb.updateSettings({
+      notifyMacOs: false,
+      notifyBotmuxFeishu: false,
+      notifyOnSessionComplete: true,
+      notifyOnWaitingInput: true,
+      notifyOnTokenSpike: true,
+      tokenSpikeThreshold10m: 5_000_000,
+      dailyDigestEnabled: true,
+      dailyDigestHour: 20,
+      dailyDigestMinute: 30,
+    });
+
+    const runtimes = new RuntimeRegistryService(appDb, []);
+    const sessions = new SessionService(appDb, tmpHome);
+    const tasks = new TaskService(appDb, tmpHome);
+    const notifier = new NotificationService(appDb, tmpHome);
+    const watchdog = new WatchdogService(appDb, runtimes, sessions, tasks, notifier, {
+      homeDir: tmpHome,
+      executor: async () => ({ ok: true, output: 'ok' }),
+    });
+    const usage = new UsageService(tmpHome);
+    const runner = new TaskRunnerService(appDb, tasks, notifier);
+    const inboxDigest = new InboxDigestService(
+      { db: appDb, runtimeRegistry: runtimes, sessionService: sessions, taskService: tasks, watchdog, usageService: usage, taskRunner: runner, notifier },
+      tmpHome
+    );
+
+    const emittedTitles: string[] = [];
+    notifier.subscribe((evt) => {
+      if (evt.type === 'notification') {
+        emittedTitles.push(String((evt.data as { title?: string }).title ?? ''));
+      }
+    });
+
+    const t0 = new Date('2026-12-06T20:00:00+08:00').getTime();
+    // 1. Seed initial baseline silently (0 notifications even with historical completed/stalled sessions)
+    await watchdog.evaluateSessionTransitions(
+      [
+        {
+          id: 'agy:s1',
+          runtime: 'agy',
+          externalId: 's1',
+          title: '重构监控平台',
+          preview: '正在调用 edit_file',
+          workspacePath: tmpHome,
+          status: 'running',
+          model: 'gemini-4',
+          gitBranch: null,
+          stepCount: 5,
+          tokensUsed: 1_000_000,
+          lastActivityAt: new Date(t0).toISOString(),
+          lastUserInputAt: new Date(t0).toISOString(),
+          linkedTaskId: null,
+          sourceMeta: {},
+        },
+        {
+          id: 'agy:old',
+          runtime: 'agy',
+          externalId: 'old',
+          title: '历史已完成会话',
+          preview: '早就跑完了',
+          workspacePath: tmpHome,
+          status: 'completed',
+          model: 'gemini-4',
+          gitBranch: null,
+          stepCount: 3,
+          tokensUsed: 100_000,
+          lastActivityAt: new Date(t0 - 3600_000).toISOString(),
+          lastUserInputAt: null,
+          linkedTaskId: null,
+          sourceMeta: { lastReply: '早就跑完了，这是一条很长的历史结论摘要' },
+        },
+      ],
+      t0
+    );
+    expect(emittedTitles).toEqual([]);
+
+    // 2. Live transition running -> completed + token spike triggers exact cards
+    const t1 = t0 + 120_000;
+    await watchdog.evaluateSessionTransitions(
+      [
+        {
+          id: 'agy:s1',
+          runtime: 'agy',
+          externalId: 's1',
+          title: '重构监控平台',
+          preview: '全部改动已完成并验证通过，单测 100% 绿灯。',
+          workspacePath: tmpHome,
+          status: 'completed',
+          model: 'gemini-4',
+          gitBranch: null,
+          stepCount: 12,
+          tokensUsed: 7_500_000,
+          lastActivityAt: new Date(t1).toISOString(),
+          lastUserInputAt: new Date(t0).toISOString(),
+          linkedTaskId: null,
+          sourceMeta: { lastReply: '全部改动已完成并验证通过，单测 100% 绿灯。' },
+        },
+      ],
+      t1
+    );
+    expect(emittedTitles.some((x) => x.startsWith('任务已完成：重构监控平台'))).toBe(true);
+    expect(emittedTitles.some((x) => x.startsWith('异常烧 Token：重构监控平台'))).toBe(true);
+
+    // 3. Real heals excludes L0 probes
+    await watchdog.dispatchAction({
+      incidentType: 'session_stalled',
+      level: 'L0',
+      targetType: 'session',
+      targetId: 'agy:s1',
+      targetName: 's1',
+      title: '空转探活',
+      reason: 'test',
+      actionKind: 'probe_stalled_session',
+      proposedCommand: null,
+    });
+    expect(watchdog.countRealHeals(7)).toBe(0);
+    expect(watchdog.countDiagnostics(7)).toBe(1);
+    expect(watchdog.listActions(50, undefined, { includeDiagnostics: false }).length).toBe(0);
+
+    // 4. Insert session row so digest & inbox have real data and verify ack + once/day scheduled push
+    const nowIso = new Date('2026-12-06T20:35:00+08:00').toISOString();
+    appDb.db
+      .prepare(
+        `INSERT INTO sessions (id, runtime, external_id, title, preview, workspace_path, status, model, git_branch, step_count, tokens_used, last_activity_at, last_user_input_at, linked_task_id, source_meta_json, updated_at)
+         VALUES ('agy:s1', 'agy', 's1', '重构监控平台', '已完成验证', ?, 'completed', 'gemini-4', NULL, 12, 7500000, ?, NULL, NULL, '{"lastReply":"已完成验证并同步云端"}', ?)`
+      )
+      .run(tmpHome, nowIso, nowIso);
+
+    const snap1 = await inboxDigest.getInboxSnapshot();
+    const doneItem = snap1.items.find((i) => i.sessionId === 'agy:s1');
+    expect(doneItem?.bucket).toBe('p2_delivered');
+    inboxDigest.ackItem(doneItem!.id, 'ack');
+    const snap2 = await inboxDigest.getInboxSnapshot();
+    expect(snap2.items.some((i) => i.id === doneItem!.id)).toBe(false);
+    expect(snap2.ackedCount).toBe(1);
+
+    // Scheduled daily digest: before 20:30 skips; after 20:30 pushes once; second call skips!
+    const beforeDue = await inboxDigest.maybeRunScheduledDigest(new Date('2026-12-06T20:10:00+08:00'));
+    expect(beforeDue).toBe(false);
+    const firstPush = await inboxDigest.maybeRunScheduledDigest(new Date('2026-12-06T20:35:00+08:00'));
+    expect(firstPush).toBe(true);
+    const secondPush = await inboxDigest.maybeRunScheduledDigest(new Date('2026-12-06T21:00:00+08:00'));
+    expect(secondPush).toBe(false);
+
+    appDb.close();
+  });
+
+  it('refreshFast immediately flips AGY sessions with final text reply to completed (zero 45s tail drag)', () => {
+    const tmpHome = makeTempHome();
+    const agyDir = path.join(tmpHome, '.gemini', 'antigravity-cli');
+    fs.mkdirSync(agyDir, { recursive: true });
+
+    // Create minimal read-only-compatible AGY conversation_summaries.db
+    const sumDb = createDatabase(path.join(agyDir, 'conversation_summaries.db'));
+    sumDb.db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        source TEXT,
+        project_id TEXT,
+        agent_name TEXT,
+        not_fully_idle INTEGER,
+        killed INTEGER,
+        last_user_input_time TEXT
+      );
+    `);
+    const nowIso = new Date().toISOString();
+    sumDb.db
+      .prepare(
+        `INSERT INTO conversation_summaries VALUES
+          ('conv-done', '已完工会话', 'p', 4, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'cli', 'p1', 'agy', 0, 0, ?),
+          ('conv-tool', '调用工具中', 'p', 4, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'cli', 'p1', 'agy', 0, 0, ?)`
+      )
+      .run(nowIso, tmpHome, nowIso, nowIso, tmpHome, nowIso);
+    sumDb.close();
+
+    const writeTranscript = (cid: string, lines: object[]) => {
+      const logDir = path.join(agyDir, 'brain', cid, '.system_generated', 'logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(logDir, 'transcript.jsonl'),
+        lines.map((l) => JSON.stringify(l)).join('\n') + '\n'
+      );
+    };
+
+    // conv-done was written 0s ago but ends with final text reply (no tool_calls) -> completed immediately!
+    writeTranscript('conv-done', [
+      { type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso, content: '全部修改已完成并通过验证。' },
+    ]);
+    // conv-tool was written 0s ago and ends with pending tool_calls -> running!
+    writeTranscript('conv-tool', [
+      { type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso, tool_calls: [{ name: 'run_command' }] },
+    ]);
+
+    const appDb = createDatabase(':memory:');
+    const svc = new SessionService(appDb, tmpHome);
+    const first = svc.refreshFast();
+    expect(first.changed).toBe(true);
+    expect(first.sessions.find((s) => s.externalId === 'conv-done')?.status).toBe('completed');
+    expect(first.sessions.find((s) => s.externalId === 'conv-tool')?.status).toBe('running');
+
+    // Second scan with no disk changes reports changed=false (avoids redundant SSE pushes)
+    const second = svc.refreshFast();
+    expect(second.changed).toBe(false);
+    appDb.close();
+  });
+});

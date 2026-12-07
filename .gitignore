@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.app/
+*.bundle
+*.pem
+*.key
+.env
+.env.*
+cloud-sync.json
+l3-patterns.json
+workspaces.json
+coverage/
