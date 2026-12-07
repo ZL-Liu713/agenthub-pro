@@ -154,7 +154,10 @@ export function UsagePage({ refreshSignal }: { refreshSignal: number }) {
       {/* By Runtime Breakdown */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
         {data.byRuntime.map((rt) => (
-          <div key={rt.runtime} className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 shadow-xs">
+          <div
+            key={rt.runtime}
+            className="glass-panel rounded-xl p-4 transition-colors hover:border-slate-600/80"
+          >
             <div className="flex items-center justify-between">
               <span className="text-sm font-semibold text-slate-100">{rt.label}</span>
               <Badge value={rt.todayTokens > 0 ? 'busy' : 'idle'} label={`今日 ${fmtTok(rt.todayTokens)}`} />

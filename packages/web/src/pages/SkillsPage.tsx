@@ -87,13 +87,13 @@ export function SkillsPage({ refreshSignal }: { refreshSignal: number }) {
                 onChange={(e) => setQ(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && void load()}
                 placeholder="搜索 Skill 名称 / 描述..."
-                className="rounded-lg border border-slate-200 py-1.5 pr-3 pl-8 text-xs"
+                className="rounded-lg border border-slate-700 bg-slate-950/80 py-1.5 pr-3 pl-8 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
               />
             </div>
             <select
               value={source}
               onChange={(e) => setSource(e.target.value)}
-              className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
+              className="rounded-lg border border-slate-700 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
             >
               <option value="">全部来源</option>
               <option value="agy-plugin">AGY Plugins</option>
@@ -102,7 +102,7 @@ export function SkillsPage({ refreshSignal }: { refreshSignal: number }) {
               <option value="agents-shared">.agents Shared</option>
               <option value="botmux">Botmux</option>
             </select>
-            <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-300">
+            <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950/70 px-2.5 py-1.5 text-xs text-slate-300">
               <input
                 type="checkbox"
                 checked={conflictsOnly}
@@ -175,7 +175,7 @@ export function SkillsPage({ refreshSignal }: { refreshSignal: number }) {
           action={
             <button
               onClick={() => setSelected(null)}
-              className="text-xs text-slate-500 hover:text-slate-800"
+              className="text-xs text-slate-400 hover:text-slate-100"
             >
               关闭
             </button>

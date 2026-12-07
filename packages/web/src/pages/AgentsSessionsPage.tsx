@@ -168,7 +168,7 @@ export function AgentsSessionsPage({ refreshSignal }: { refreshSignal: number })
           action={
             <button
               onClick={() => setSelected(null)}
-              className="text-xs text-slate-500 hover:text-slate-800"
+              className="text-xs text-slate-400 hover:text-slate-100"
             >
               关闭
             </button>
@@ -180,7 +180,7 @@ export function AgentsSessionsPage({ refreshSignal }: { refreshSignal: number })
               <span>模型：{selected.session.model ?? '—'}</span>
               <span>分支：{selected.session.gitBranch ?? '—'}</span>
               {selected.session.workspacePath && (
-                <code className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-0.5 text-[11px]">
+                <code className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-200">
                   <Terminal className="h-3 w-3" /> cd &quot;{selected.session.workspacePath}&quot;
                 </code>
               )}

@@ -66,7 +66,7 @@ export function RadarPage({ refreshSignal }: { refreshSignal: number }) {
               <Send className="h-3.5 w-3.5" /> 推送摘要到 Botmux 飞书
             </button>
           )}
-          {pushMsg && <span className="text-xs font-medium text-emerald-700">{pushMsg}</span>}
+          {pushMsg && <span className="text-xs font-medium text-emerald-300">{pushMsg}</span>}
         </div>
         {reports.length > 0 && (
           <select
@@ -114,7 +114,7 @@ export function RadarPage({ refreshSignal }: { refreshSignal: number }) {
               {filteredItems.map((item) => (
                 <div
                   key={item.id}
-                  className="flex flex-col justify-between rounded-xl border border-slate-800 bg-slate-950/60 p-4 transition hover:border-indigo-200"
+                  className="flex flex-col justify-between rounded-xl border border-slate-800 bg-slate-950/60 p-4 transition hover:border-indigo-400/50"
                 >
                   <div>
                     <div className="flex items-start justify-between gap-2">
