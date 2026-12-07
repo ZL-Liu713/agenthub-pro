@@ -195,44 +195,54 @@ struct PopoverView: View {
                 .padding(.top, 9)
                 .padding(.bottom, 6)
 
-                // Compact runtime dots strip + bulk controls
+                // Compact runtime dots strip + bulk controls (single-line, never wraps pills)
                 HStack(spacing: 6) {
-                    ForEach(snap.runtimes) { rt in
-                        HStack(spacing: 3) {
-                            Circle()
-                                .fill(runtimeColor(rt))
-                                .frame(width: 5.5, height: 5.5)
-                            Text(rt.shortName)
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundColor(.white.opacity(0.75))
-                            if rt.runningSessions > 0 {
-                                Text("\(rt.runningSessions)")
-                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                    .foregroundColor(.cyan)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(snap.runtimes) { rt in
+                                HStack(spacing: 2.5) {
+                                    Circle()
+                                        .fill(runtimeColor(rt))
+                                        .frame(width: 5, height: 5)
+                                    Text(rt.shortName)
+                                        .font(.system(size: 9.5, weight: .medium))
+                                        .foregroundColor(.white.opacity(0.78))
+                                        .lineLimit(1)
+                                    if rt.runningSessions > 0 {
+                                        Text("\(rt.runningSessions)")
+                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                            .foregroundColor(.cyan)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 2.5)
+                                .background(Color.white.opacity(0.055))
+                                .cornerRadius(4)
+                                .help(rt.summary)
                             }
                         }
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2.5)
-                        .background(Color.white.opacity(0.05))
-                        .cornerRadius(4)
-                        .help(rt.summary)
                     }
-                    Spacer()
                     if selectedBucket != nil {
                         Button("全部") {
                             selectedBucket = nil
                         }
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: 9.5, weight: .medium))
                         .foregroundColor(.cyan)
+                        .lineLimit(1)
+                        .fixedSize()
                         .buttonStyle(.plain)
                     }
                     if unackedDeliveredCount > 1 {
                         Button("全验收") {
                             Task { await store.ackAllDelivered() }
                         }
-                        .font(.system(size: 10, weight: .medium))
+                        .font(.system(size: 9.5, weight: .medium))
                         .foregroundColor(.green)
-                        .padding(.horizontal, 6)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 5.5)
                         .padding(.vertical, 2.5)
                         .background(Color.green.opacity(0.14))
                         .cornerRadius(4)
@@ -356,17 +366,21 @@ struct PopoverView: View {
                 Text(label)
                     .font(.system(size: 9.5, weight: .semibold, design: isLocal ? .default : .monospaced))
                     .foregroundColor(active ? .white : .white.opacity(0.75))
+                    .lineLimit(1)
                 if running > 0 {
                     Text("\(running)")
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .foregroundColor(.cyan)
+                        .lineLimit(1)
                 }
                 if let g = gpu {
                     Text(g)
                         .font(.system(size: 8.5, weight: .medium, design: .monospaced))
                         .foregroundColor(.green)
+                        .lineLimit(1)
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 6)
             .padding(.vertical, 2.5)
             .background(active ? Color.purple.opacity(0.26) : Color.white.opacity(0.05))
