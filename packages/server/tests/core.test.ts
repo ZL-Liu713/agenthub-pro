@@ -23,6 +23,7 @@ import {
   findCodexLockStates,
 } from '../src/services/sessionService.js';
 import { RemoteHostService, isValidRemoteTarget } from '../src/services/remoteHostService.js';
+import { HistoryService, buildRemoteHistoryScript, computeStreaks, toShanghaiDate } from '../src/services/historyService.js';
 import { countRecentErrorLines } from '../src/utils/exec.js';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
@@ -738,7 +739,8 @@ describe('Plan A: log error filtering, question detection, silent watchdog basel
     expect(watchdog.listActions(50, undefined, { includeDiagnostics: false }).length).toBe(0);
 
     // 4. Insert session row so digest & inbox have real data and verify ack + once/day scheduled push
-    const nowIso = new Date('2026-12-06T20:35:00+08:00').toISOString();
+    const todayKey = toShanghaiDate(Date.now());
+    const nowIso = new Date(Date.now() - 30 * 60_000).toISOString();
     appDb.db
       .prepare(
         `INSERT INTO sessions (id, runtime, external_id, title, preview, workspace_path, status, model, git_branch, step_count, tokens_used, last_activity_at, last_user_input_at, linked_task_id, source_meta_json, updated_at)
@@ -755,11 +757,11 @@ describe('Plan A: log error filtering, question detection, silent watchdog basel
     expect(snap2.ackedCount).toBe(1);
 
     // Scheduled daily digest: before 20:30 skips; after 20:30 pushes once; second call skips!
-    const beforeDue = await inboxDigest.maybeRunScheduledDigest(new Date('2026-12-06T20:10:00+08:00'));
+    const beforeDue = await inboxDigest.maybeRunScheduledDigest(new Date(`${todayKey}T20:10:00+08:00`));
     expect(beforeDue).toBe(false);
-    const firstPush = await inboxDigest.maybeRunScheduledDigest(new Date('2026-12-06T20:35:00+08:00'));
+    const firstPush = await inboxDigest.maybeRunScheduledDigest(new Date(`${todayKey}T20:35:00+08:00`));
     expect(firstPush).toBe(true);
-    const secondPush = await inboxDigest.maybeRunScheduledDigest(new Date('2026-12-06T21:00:00+08:00'));
+    const secondPush = await inboxDigest.maybeRunScheduledDigest(new Date(`${todayKey}T21:00:00+08:00`));
     expect(secondPush).toBe(false);
 
     appDb.close();
@@ -1446,6 +1448,169 @@ describe('Codex session liveness, thread naming & rollout transcript parsing', (
     expect(detail?.recentTranscript.some((l) => l.includes('你] Verify the latest spreadsheet'))).toBe(true);
     expect(detail?.recentTranscript.some((l) => l.includes('助手] Found 213 paired rows'))).toBe(true);
     expect(detail?.recentTranscript.some((l) => l.includes('工具] exec'))).toBe(true);
+    appDb.close();
+  });
+});
+
+describe('HistoryService multi-day turn splitting, dedup & streak analytics', () => {
+  it('computes current (anchored on today or yesterday) and longest active streaks accurately', () => {
+    expect(computeStreaks([], '2026-12-07')).toEqual({ currentStreakDays: 0, longestStreakDays: 0 });
+    expect(
+      computeStreaks(
+        ['2026-11-01', '2026-11-02', '2026-11-03', '2026-11-04', '2026-12-05', '2026-12-06'],
+        '2026-12-07'
+      )
+    ).toEqual({ currentStreakDays: 2, longestStreakDays: 4 });
+    expect(
+      computeStreaks(['2026-12-01', '2026-12-02', '2026-12-04'], '2026-12-07')
+    ).toEqual({ currentStreakDays: 0, longestStreakDays: 2 });
+  });
+
+  it('splits resumed multi-day Codex threads proportionally, deduplicates Botmux/AGY, ignores AGY timer wakeups, and stays idempotent', async () => {
+    const tmpHome = makeTempHome();
+    const nowMs = Date.now();
+    const day0Ms = nowMs - 2 * 86_400_000;
+    const day1Ms = nowMs - 86_400_000;
+    const day0 = toShanghaiDate(day0Ms);
+    const day1 = toShanghaiDate(day1Ms);
+    const day0Iso = new Date(day0Ms).toISOString();
+    const day1Iso = new Date(day1Ms).toISOString();
+
+    // 1. Codex multi-day thread: 1 completed turn on day0, 3 completed turns on day1 -> total 4 turns, 40,000 tokens -> 10k / 30k split
+    const codexDir = path.join(tmpHome, '.codex');
+    fs.mkdirSync(codexDir, { recursive: true });
+    const stateDb = createDatabase(path.join(codexDir, 'state_5.sqlite'));
+    stateDb.db.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, name TEXT, title TEXT, preview TEXT, first_user_message TEXT,
+        cwd TEXT, model TEXT, reasoning_effort TEXT, tokens_used INTEGER,
+        created_at INTEGER, updated_at INTEGER, updated_at_ms INTEGER, archived INTEGER DEFAULT 0
+      );
+    `);
+    const codexTid = '01a20000-0000-7000-8000-0000000000aa';
+    stateDb.db
+      .prepare(`INSERT INTO threads VALUES (?, 'Multi-Day Refactor', 'old title', 'old', 'Start refactor', ?, 'gpt-5', 'high', 40000, ?, ?, ?, 0)`)
+      .run(codexTid, path.join(tmpHome, 'repo-alpha'), Math.floor(day0Ms / 1000), Math.floor(day1Ms / 1000), day1Ms);
+    stateDb.close();
+
+    const histDb = createDatabase(path.join(codexDir, 'thread_history_1.sqlite'));
+    histDb.db.exec(`
+      CREATE TABLE thread_turns (
+        thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER, status TEXT,
+        started_at INTEGER, completed_at INTEGER, duration_ms INTEGER
+      );
+    `);
+    const insTurn = histDb.db.prepare(`INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?, ?, ?)`);
+    insTurn.run(codexTid, 't1', 1, 'completed', Math.floor(day0Ms / 1000), Math.floor(day0Ms / 1000) + 10, 10_000);
+    insTurn.run(codexTid, 't2', 2, 'completed', Math.floor(day1Ms / 1000), Math.floor(day1Ms / 1000) + 20, 20_000);
+    insTurn.run(codexTid, 't3', 3, 'completed', Math.floor(day1Ms / 1000) + 30, Math.floor(day1Ms / 1000) + 45, 15_000);
+    insTurn.run(codexTid, 't4', 4, 'completed', Math.floor(day1Ms / 1000) + 60, Math.floor(day1Ms / 1000) + 90, 30_000);
+    histDb.close();
+
+    // 2. Botmux usage referencing an AGY cliSessionId (must deduplicate from AGY!)
+    const dupAgyCid = '22222222-2222-4222-8222-222222222222';
+    const bmxDir = path.join(tmpHome, '.botmux', 'usage');
+    fs.mkdirSync(bmxDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(bmxDir, `usage-${day1}.jsonl`),
+      JSON.stringify({
+        ts: day1Iso,
+        sessionId: 'bmx-sess-1',
+        cliSessionId: dupAgyCid,
+        title: 'Botmux Hosted Query',
+        model: 'gemini-4',
+        inputTokens: 500,
+        outputTokens: 200,
+        cacheReadTokens: 300,
+        totalTokens: 1000,
+      }) + '\n'
+    );
+
+    // 3. Direct AGY session (2 real user turns + 1 SYSTEM_MESSAGE timer wakeup that must NOT be counted as user demand)
+    const directAgyCid = '11111111-1111-4111-8111-111111111111';
+    const writeAgy = (cid: string, entries: object[]) => {
+      const ld = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain', cid, '.system_generated', 'logs');
+      fs.mkdirSync(ld, { recursive: true });
+      fs.writeFileSync(path.join(ld, 'transcript.jsonl'), entries.map((e) => JSON.stringify(e)).join('\n') + '\n');
+    };
+    writeAgy(directAgyCid, [
+      { type: 'USER_INPUT', created_at: day1Iso, content: 'Fix login redirect' },
+      { type: 'PLANNER_RESPONSE', status: 'DONE', created_at: day1Iso, model: 'gemini-4', input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, tool_calls: [{ name: 'edit_file' }], content: '' },
+      { type: 'PLANNER_RESPONSE', status: 'DONE', created_at: day1Iso, model: 'gemini-4', input_tokens: 100, output_tokens: 80, cache_read_tokens: 20, content: 'Fixed redirect logic.' },
+      { type: 'USER_INPUT', created_at: day1Iso, content: '<SYSTEM_MESSAGE>timer fired</SYSTEM_MESSAGE>' },
+      { type: 'PLANNER_RESPONSE', status: 'DONE', created_at: day1Iso, model: 'gemini-4', input_tokens: 50, output_tokens: 20, cache_read_tokens: 0, content: 'Timer acked.' },
+      { type: 'USER_INPUT', created_at: day1Iso, content: 'Add unit test' },
+      { type: 'PLANNER_RESPONSE', status: 'DONE', created_at: day1Iso, model: 'gemini-4', input_tokens: 120, output_tokens: 60, cache_read_tokens: 0, content: 'Added unit test and verified.' },
+    ]);
+    writeAgy(dupAgyCid, [
+      { type: 'USER_INPUT', created_at: day1Iso, content: 'Duplicate botmux prompt' },
+      { type: 'PLANNER_RESPONSE', status: 'DONE', created_at: day1Iso, model: 'gemini-4', input_tokens: 500, output_tokens: 200, cache_read_tokens: 300, content: 'Reply' },
+    ]);
+
+    // 4. Local Claude Code session (1 real user prompt + 1 tool_result user record)
+    const claudeDir = path.join(tmpHome, '.claude', 'projects', 'demo-proj');
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(claudeDir, 'claude-s1.jsonl'),
+      [
+        { type: 'user', timestamp: day1Iso, cwd: path.join(tmpHome, 'repo-beta'), message: { content: 'Audit API schema' } },
+        { type: 'assistant', timestamp: day1Iso, message: { model: 'claude-sonnet', content: [{ type: 'tool_use', name: 'Read' }], usage: { input_tokens: 200, output_tokens: 40 } } },
+        { type: 'user', timestamp: day1Iso, message: { content: [{ type: 'tool_result', content: 'ok' }] } },
+        { type: 'assistant', timestamp: day1Iso, message: { model: 'claude-sonnet', content: [{ type: 'text', text: 'Schema audit passed.' }], usage: { input_tokens: 300, output_tokens: 100 } } },
+      ]
+        .map((x) => JSON.stringify(x))
+        .join('\n') + '\n'
+    );
+
+    const appDb = createDatabase(':memory:');
+    // Add 1 Done task and 1 inbox ack on day1
+    appDb.db
+      .prepare(
+        `INSERT INTO tasks (id, title, description, status, priority, category, sla_timeout_min, escalation_policy, last_progress_at, created_at, updated_at)
+         VALUES ('t_done', 'Ship history page', '', 'Done', 'P1', 'dev', 60, 'notify_only', ?, ?, ?)`
+      )
+      .run(day1Iso, day1Iso, day1Iso);
+    appDb.db
+      .prepare(`INSERT INTO inbox_acks (item_key, action, created_at) VALUES ('ack-1', 'ack', ?)`)
+      .run(day1Iso);
+
+    const svc = new HistoryService(appDb, tmpHome);
+    const s1 = await svc.syncAll({ full: true, includeRemote: false, includeGit: false });
+    expect(s1.totalRows).toBe(5); // codex(day0) + codex(day1) + botmux(day1) + agy(day1) + claude(day1)
+
+    // Idempotent second sync produces identical counts
+    const s2 = await svc.syncAll({ full: true, includeRemote: false, includeGit: false });
+    expect(s2.totalRows).toBe(5);
+
+    const ov = svc.getOverview({ range: '7d' });
+    expect(ov.summary.distinctSessions).toBe(4); // codex + botmux + direct agy + claude (dupAgy excluded)
+    expect(ov.summary.sessionDays).toBe(5);
+    expect(ov.summary.totalCompletedTurns).toBe(8); // 4 codex + 1 botmux + 2 agy + 1 claude
+    expect(ov.summary.tasksDone).toBe(1);
+    expect(ov.summary.inboxAcked).toBe(1);
+    // Token total must NOT double-count multi-day codex thread (40000 exact)
+    const codexRt = ov.byRuntime.find((r) => r.key === 'codex');
+    expect(codexRt?.tokensTotal).toBe(40_000);
+    expect(codexRt?.sessions).toBe(1);
+    expect(codexRt?.activeDays).toBe(2);
+
+    const d0 = svc.getDayDetail(day0);
+    expect(d0.sessions).toHaveLength(1);
+    expect(d0.sessions[0].isNew).toBe(true);
+    expect(d0.sessions[0].isFinalDay).toBe(false);
+    expect(d0.sessions[0].tokensTotal).toBe(10_000);
+
+    const d1 = svc.getDayDetail(day1);
+    const d1Codex = d1.sessions.find((x) => x.runtime === 'codex');
+    expect(d1Codex?.isNew).toBe(false);
+    expect(d1Codex?.isFinalDay).toBe(true);
+    expect(d1Codex?.tokensTotal).toBe(30_000);
+    expect(d1.tasksDoneList).toHaveLength(1);
+    expect(d1.ackedCount).toBe(1);
+
+    // Ensure remote python script builder injects numeric SINCE_TS cleanly
+    const pyScript = buildRemoteHistoryScript(1234567);
+    expect(pyScript.startsWith('SINCE_TS = 1234567\n')).toBe(true);
     appDb.close();
   });
 });

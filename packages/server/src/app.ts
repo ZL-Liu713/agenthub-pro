@@ -33,6 +33,7 @@ import {
 import { TopologyService } from './services/topologyService.js';
 import { InboxDigestService } from './services/inboxDigestService.js';
 import { RemoteHostService } from './services/remoteHostService.js';
+import { HistoryService } from './services/historyService.js';
 
 export interface AppContext {
   app: FastifyInstance;
@@ -49,6 +50,7 @@ export interface AppContext {
   taskRunner: TaskRunnerService;
   topologyService: TopologyService;
   inboxDigest: InboxDigestService;
+  historyService: HistoryService;
   cloudSync: CloudSyncService;
 }
 
@@ -87,6 +89,7 @@ export async function buildApp(options: {
     { db, sessionService, notifier },
     { homeDir: options.homeDir }
   );
+  const historyService = new HistoryService(db, options.homeDir, remoteHosts);
   const inboxDigest = new InboxDigestService(
     {
       db,
@@ -246,6 +249,39 @@ export async function buildApp(options: {
   app.post('/api/digest/push', async (req) => {
     const body = (req.body as { date?: string; force?: boolean } | undefined) ?? {};
     return inboxDigest.pushDailyDigestToFeishu({ date: body.date, force: body.force !== false });
+  });
+
+  // Historical productivity & usage analytics (local + remote read-only backfill persisted in SQLite)
+  app.get('/api/history/overview', async (req) => {
+    const q = req.query as { range?: string; hostId?: string; runtime?: string };
+    if (!historyService.hasAnyHistory() && !historyService.getSyncStatus().syncing) {
+      await historyService.syncAll({ full: true, includeRemote: false, includeGit: false });
+    }
+    return historyService.getOverview({
+      range: q.range,
+      hostId: q.hostId,
+      runtime: q.runtime,
+    });
+  });
+
+  app.get('/api/history/day/:date', async (req) => {
+    const { date } = req.params as { date: string };
+    const q = req.query as { hostId?: string; runtime?: string };
+    return historyService.getDayDetail(date, {
+      hostId: q.hostId,
+      runtime: q.runtime,
+    });
+  });
+
+  app.post('/api/history/sync', async (req) => {
+    const q = req.query as { full?: string; remote?: string; git?: string };
+    const body = (req.body as { full?: boolean; includeRemote?: boolean; includeGit?: boolean } | undefined) ?? {};
+    const full = body.full ?? (q.full === 'true' ? true : q.full === 'false' ? false : undefined);
+    const includeRemote = body.includeRemote ?? (q.remote === 'false' ? false : true);
+    const includeGit = body.includeGit ?? (q.git === 'false' ? false : true);
+    const status = await historyService.syncAll({ full, includeRemote, includeGit });
+    notifier.emitEvent('history_updated', { totalRows: status.totalRows, latestDate: status.latestDate });
+    return status;
   });
 
   // SSE stream
@@ -719,6 +755,7 @@ export async function buildApp(options: {
     taskRunner,
     topologyService,
     inboxDigest,
+    historyService,
     cloudSync,
   };
 }

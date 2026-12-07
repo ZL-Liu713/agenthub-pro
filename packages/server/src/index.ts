@@ -25,6 +25,15 @@ async function main() {
       await ctx.watchdog.evaluateSessionTransitions(sessions);
       ctx.skillService.scanAll();
       ctx.taskService.syncExternalSources();
+      // Non-blocking historical backfill (full on first boot, incremental thereafter)
+      void ctx.historyService
+        .syncAll({ includeRemote: true, includeGit: true })
+        .then((hs) => {
+          ctx.notifier.emitEvent('history_updated', { totalRows: hs.totalRows });
+        })
+        .catch((err) => {
+          console.error('[AgentHub_Pro] initial history backfill error:', err);
+        });
       if (ctx.cloudSync.getSafeStatus().enabled) {
         await ctx.cloudSync.syncOnce();
       }
@@ -139,6 +148,20 @@ async function main() {
     }
   }, 60_000);
 
+  // Low-frequency incremental history sync (every 30 min; decoupled from 30s live remote probe)
+  const historySyncTimer = setInterval(async () => {
+    try {
+      const hs = await ctx.historyService.syncAll({
+        full: false,
+        includeRemote: true,
+        includeGit: true,
+      });
+      ctx.notifier.emitEvent('history_updated', { totalRows: hs.totalRows });
+    } catch (err) {
+      console.error('[AgentHub_Pro] incremental history sync error:', err);
+    }
+  }, 30 * 60_000);
+
   const shutdown = async () => {
     stopped = true;
     clearInterval(fastSessionTimer);
@@ -147,6 +170,7 @@ async function main() {
     clearInterval(taskSyncTimer);
     clearInterval(radarTimer);
     clearInterval(digestTimer);
+    clearInterval(historySyncTimer);
     clearInterval(cloudSyncTimer);
     await ctx.app.close();
     ctx.db.close();

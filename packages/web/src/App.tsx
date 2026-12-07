@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Activity,
   BarChart3,
+  CalendarDays,
   CheckSquare,
   ChevronDown,
   ChevronRight,
@@ -19,6 +20,7 @@ import {
 import { api } from './api/client';
 import { InboxPage } from './pages/InboxPage';
 import { DigestPage } from './pages/DigestPage';
+import { HistoryPage } from './pages/HistoryPage';
 import { RemoteHostsPage } from './pages/RemoteHostsPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { TasksPage } from './pages/TasksPage';
@@ -31,6 +33,7 @@ import { AuditSettingsPage } from './pages/AuditSettingsPage';
 const PRIMARY_NAV = [
   { id: 'inbox', label: '行动收件箱', icon: Inbox },
   { id: 'digest', label: '今日复盘', icon: FileText },
+  { id: 'history', label: '历史战绩', icon: CalendarDays },
   { id: 'remote', label: '远端设备', icon: Server },
 ] as const;
 
@@ -48,6 +51,7 @@ const ALL_NAV = [...PRIMARY_NAV, ...SECONDARY_NAV];
 
 export function App() {
   const [activeTab, setActiveTab] = useState<string>('inbox');
+  const [digestDate, setDigestDate] = useState<string | null>(null);
   const [toolsExpanded, setToolsExpanded] = useState(false);
   const [attentionCount, setAttentionCount] = useState(0);
   const [refreshSignal, setRefreshSignal] = useState(0);
@@ -93,6 +97,7 @@ export function App() {
     es.addEventListener('task_updated', onUpdate);
     es.addEventListener('task_run_update', onUpdate);
     es.addEventListener('radar_report', onUpdate);
+    es.addEventListener('history_updated', onUpdate);
     es.addEventListener('cloud_synced', onUpdate);
     es.addEventListener('notification', (ev) => {
       try {
@@ -283,7 +288,21 @@ export function App() {
             />
           )}
           {activeTab === 'digest' && (
-            <DigestPage refreshSignal={refreshSignal} onToast={showToast} />
+            <DigestPage
+              refreshSignal={refreshSignal}
+              onToast={showToast}
+              initialDate={digestDate}
+            />
+          )}
+          {activeTab === 'history' && (
+            <HistoryPage
+              refreshSignal={refreshSignal}
+              onToast={showToast}
+              onOpenDigestDate={(d) => {
+                setDigestDate(d);
+                setActiveTab('digest');
+              }}
+            />
           )}
           {activeTab === 'remote' && (
             <RemoteHostsPage refreshSignal={refreshSignal} onToast={showToast} />

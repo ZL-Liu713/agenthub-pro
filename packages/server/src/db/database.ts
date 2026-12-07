@@ -275,6 +275,55 @@ CREATE TABLE IF NOT EXISTS state_kv (
   value_json TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS history_session_days (
+  date TEXT NOT NULL,
+  host_id TEXT NOT NULL,
+  host_label TEXT NOT NULL,
+  runtime TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  workspace_path TEXT,
+  model TEXT,
+  is_new INTEGER NOT NULL DEFAULT 0,
+  is_final_day INTEGER NOT NULL DEFAULT 0,
+  turns_completed INTEGER NOT NULL DEFAULT 0,
+  turns_failed INTEGER NOT NULL DEFAULT 0,
+  tokens_total INTEGER NOT NULL DEFAULT 0,
+  estimated_cost_usd REAL NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  sample_prompt TEXT,
+  last_conclusion TEXT,
+  last_activity_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (date, host_id, runtime, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_hsd_date ON history_session_days(date DESC);
+CREATE INDEX IF NOT EXISTS idx_hsd_host_date ON history_session_days(host_id, date DESC);
+CREATE INDEX IF NOT EXISTS idx_hsd_runtime_date ON history_session_days(runtime, date DESC);
+
+CREATE TABLE IF NOT EXISTS history_hourly_turns (
+  date TEXT NOT NULL,
+  host_id TEXT NOT NULL,
+  runtime TEXT NOT NULL,
+  hour INTEGER NOT NULL,
+  turns INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (date, host_id, runtime, hour)
+);
+CREATE INDEX IF NOT EXISTS idx_hht_date ON history_hourly_turns(date DESC);
+
+CREATE TABLE IF NOT EXISTS history_git_commits (
+  date TEXT NOT NULL,
+  host_id TEXT NOT NULL,
+  repo_name TEXT NOT NULL,
+  repo_path TEXT NOT NULL,
+  commit_hash TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  committed_at TEXT NOT NULL,
+  author TEXT,
+  PRIMARY KEY (date, host_id, repo_name, commit_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_hgc_date ON history_git_commits(date DESC, host_id);
 `;
 
 export function createDatabase(dbPath: string = DEFAULT_DB_PATH): AppDatabase {

@@ -2232,6 +2232,36 @@ export class RemoteHostService {
   /**
    * Fetch recent transcript lines on demand for a remote session detail drawer.
    */
+  async execSshPython(
+    hostId: string,
+    pythonScript: string,
+    timeoutMs = 25_000
+  ): Promise<{ ok: boolean; stdout: string; stderr: string; error?: string }> {
+    const cfg = this.listConfigs().find((c) => c.id === hostId);
+    if (!cfg || !cfg.enabled) {
+      return { ok: false, stdout: '', stderr: '', error: 'Host not found or disabled' };
+    }
+    const sshHost = cfg.sshHost?.trim() ?? '';
+    if (!sshHost || !isValidRemoteTarget(sshHost, 'ssh')) {
+      return { ok: false, stdout: '', stderr: '', error: 'No valid SSH host configured' };
+    }
+    const res = await runCommandWithStdin(
+      'ssh',
+      this.buildSshArgs(sshHost, ['python3', '-']),
+      pythonScript,
+      timeoutMs
+    );
+    if (!res.ok) {
+      return {
+        ok: false,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        error: res.timedOut ? `SSH timed out after ${timeoutMs}ms` : res.stderr.trim().slice(0, 240) || `exit ${res.code}`,
+      };
+    }
+    return { ok: true, stdout: res.stdout, stderr: res.stderr };
+  }
+
   async fetchRemoteSessionTranscript(session: AgentSession): Promise<string[]> {
     const hostId = session.hostId;
     if (!hostId || hostId === 'local') return [];

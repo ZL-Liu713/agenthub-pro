@@ -33,15 +33,23 @@ function getTodayShanghai(): string {
 export function DigestPage({
   refreshSignal,
   onToast,
+  initialDate,
 }: {
   refreshSignal: number;
   onToast: (msg: string) => void;
+  initialDate?: string | null;
 }) {
-  const [date, setDate] = useState(getTodayShanghai);
+  const [date, setDate] = useState(() => initialDate || getTodayShanghai());
   const [report, setReport] = useState<DailyDigestReport | null>(null);
   const [settings, setSettings] = useState<PlatformSettings | null>(null);
   const [pushing, setPushing] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (initialDate && /^\d{4}-\d{2}-\d{2}$/.test(initialDate)) {
+      setDate(initialDate);
+    }
+  }, [initialDate]);
 
   const load = async () => {
     const [d, s] = await Promise.all([api.getDigest(date), api.getSettings()]);

@@ -670,6 +670,158 @@ export interface TopologySnapshot {
   codexSpawnEdgesTotal: number;
 }
 
+export type HistoryRangeKey = '7d' | '30d' | '90d' | '180d' | 'all';
+
+export interface HistoryDailyPoint {
+  date: string;
+  activeSessions: number;
+  newSessions: number;
+  completedSessions: number;
+  completedTurns: number;
+  failedTurns: number;
+  tasksDone: number;
+  inboxAcked: number;
+  gitCommits: number;
+  tokensTotal: number;
+  estimatedCostUsd: number;
+  activeDurationMs: number;
+  realHeals: number;
+  byRuntime: Record<string, { sessions: number; turns: number; tokens: number }>;
+  byHost: Record<string, { sessions: number; turns: number; tokens: number }>;
+}
+
+export interface HistoryHeatmapCell {
+  date: string;
+  activeSessions: number;
+  completedTurns: number;
+  gitCommits: number;
+  tokensTotal: number;
+}
+
+export interface HistoryBreakdownRow {
+  key: string;
+  label: string;
+  sessions: number;
+  activeDays: number;
+  completedTurns: number;
+  failedTurns: number;
+  tokensTotal: number;
+  estimatedCostUsd: number;
+  activeDurationMs: number;
+}
+
+export interface HistoryProjectRow {
+  workspacePath: string;
+  projectName: string;
+  hostLabel: string;
+  activeDays: number;
+  sessions: number;
+  completedTurns: number;
+  tokensTotal: number;
+  gitCommits: number;
+  lastDate: string;
+}
+
+export interface HistorySessionDayItem {
+  date: string;
+  hostId: string;
+  hostLabel: string;
+  runtime: RuntimeKind;
+  sessionId: string;
+  title: string;
+  workspacePath: string | null;
+  projectName: string | null;
+  model: string | null;
+  isNew: boolean;
+  isFinalDay: boolean;
+  turnsCompleted: number;
+  turnsFailed: number;
+  tokensTotal: number;
+  estimatedCostUsd: number;
+  durationMs: number;
+  samplePrompt: string | null;
+  lastConclusion: string | null;
+  lastActivityAt: string;
+}
+
+export interface HistorySyncStatus {
+  syncing: boolean;
+  lastLocalSyncAt: string | null;
+  lastRemoteSyncAt: string | null;
+  lastDurationMs: number | null;
+  earliestDate: string | null;
+  latestDate: string | null;
+  totalRows: number;
+  remoteErrors: Record<string, string>;
+}
+
+export interface HistoryOverviewResponse {
+  generatedAt: string;
+  timezone: string;
+  range: HistoryRangeKey;
+  startDate: string;
+  endDate: string;
+  hostId: string;
+  runtime: string;
+  availableHosts: Array<{ id: string; label: string; isLocal: boolean }>;
+  availableRuntimes: Array<{ id: string; label: string }>;
+  summary: {
+    totalCompletedTurns: number;
+    totalFailedTurns: number;
+    successRatePercent: number;
+    distinctSessions: number;
+    sessionDays: number;
+    newSessions: number;
+    completedSessions: number;
+    tasksDone: number;
+    inboxAcked: number;
+    gitCommits: number;
+    tokensTotal: number;
+    estimatedCostUsd: number;
+    activeDurationMs: number;
+    realHeals: number;
+    activeDays: number;
+    totalDays: number;
+    avgTurnsPerActiveDay: number;
+    avgSessionsPerActiveDay: number;
+    currentStreakDays: number;
+    longestStreakDays: number;
+    peakDay: { date: string; completedTurns: number; activeSessions: number } | null;
+  };
+  dailySeries: HistoryDailyPoint[];
+  heatmap: HistoryHeatmapCell[];
+  hourlyDistribution: Array<{ hour: number; turns: number }>;
+  byRuntime: HistoryBreakdownRow[];
+  byHost: HistoryBreakdownRow[];
+  topProjects: HistoryProjectRow[];
+  syncStatus: HistorySyncStatus;
+}
+
+export interface HistoryDayDetailResponse {
+  date: string;
+  timezone: string;
+  hostId: string;
+  runtime: string;
+  summary: {
+    activeSessions: number;
+    newSessions: number;
+    completedSessions: number;
+    completedTurns: number;
+    failedTurns: number;
+    tasksDone: number;
+    inboxAcked: number;
+    gitCommits: number;
+    tokensTotal: number;
+    estimatedCostUsd: number;
+    activeDurationMs: number;
+    realHeals: number;
+  };
+  sessions: HistorySessionDayItem[];
+  commits: Array<{ repoName: string; hash: string; subject: string; time: string; author?: string }>;
+  tasksDoneList: Array<{ id: string; title: string; priority: string; category: string; updatedAt: string }>;
+  ackedCount: number;
+}
+
 export const ALLOWED_TASK_TRANSITIONS: Record<TaskStatus, TaskStatus[]> = {
   Backlog: ['Queued', 'Running', 'NeedsHuman', 'Done', 'Archived'],
   Queued: ['Backlog', 'Running', 'Blocked', 'NeedsHuman', 'Done', 'Archived'],

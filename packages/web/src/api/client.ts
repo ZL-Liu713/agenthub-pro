@@ -4,6 +4,10 @@ import type {
   DailyDigestReport,
   DiscoveredRemoteCandidate,
   HealActionRecord,
+  HistoryDayDetailResponse,
+  HistoryOverviewResponse,
+  HistoryRangeKey,
+  HistorySyncStatus,
   McpServerAsset,
   OverviewStats,
   PlatformSettings,
@@ -92,6 +96,28 @@ export const api = {
     }),
   getDigest: (date?: string) =>
     request<DailyDigestReport>(`/api/digest${date ? `?date=${encodeURIComponent(date)}` : ''}`),
+  getHistoryOverview: (params?: { range?: HistoryRangeKey; hostId?: string; runtime?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.range) sp.set('range', params.range);
+    if (params?.hostId && params.hostId !== 'all') sp.set('hostId', params.hostId);
+    if (params?.runtime && params.runtime !== 'all') sp.set('runtime', params.runtime);
+    const qs = sp.toString();
+    return request<HistoryOverviewResponse>(`/api/history/overview${qs ? `?${qs}` : ''}`);
+  },
+  getHistoryDay: (date: string, params?: { hostId?: string; runtime?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.hostId && params.hostId !== 'all') sp.set('hostId', params.hostId);
+    if (params?.runtime && params.runtime !== 'all') sp.set('runtime', params.runtime);
+    const qs = sp.toString();
+    return request<HistoryDayDetailResponse>(
+      `/api/history/day/${encodeURIComponent(date)}${qs ? `?${qs}` : ''}`
+    );
+  },
+  syncHistory: (options?: { full?: boolean; includeRemote?: boolean; includeGit?: boolean }) =>
+    request<HistorySyncStatus>('/api/history/sync', {
+      method: 'POST',
+      body: JSON.stringify(options ?? {}),
+    }),
   pushDigest: (date?: string) =>
     request<{ ok: boolean; skipped?: boolean; reason?: string; report: DailyDigestReport }>(
       '/api/digest/push',
