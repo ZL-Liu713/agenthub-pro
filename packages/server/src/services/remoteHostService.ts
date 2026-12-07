@@ -401,12 +401,27 @@ for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], 
                 if tid:
                     finished_bg.add(tid)
                     finished_short.add(tid.split("/")[-1])
+            if t == "SYSTEM_MESSAGE" and not re.search(r"\bstill running\b", raw_txt, re.I):
+                for sm in re.finditer(r"\bsender=([0-9a-f-]{8,}/task-\d+)\b", raw_txt, re.I):
+                    tid = sm.group(1)
+                    info = started_bg.get(tid)
+                    if info and info[3]:
+                        finished_bg.add(tid)
+                        finished_short.add(info[0])
             if t == "GENERIC" and obj.get("status") == "RUNNING" and not prev_daemon:
                 ms = re.search(r"Tool is running as a background task with task id:\s*([0-9a-f-]{8,}/task-\d+)", raw_txt, re.I)
                 if ms:
                     fid = ms.group(1)
                     cm = re.search(r"Created At:\s*([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.+\-Z]+)", raw_txt)
-                    started_bg[fid] = (fid.split("/")[-1], parse_iso_ts(cm.group(1)) if cm else None, prev_sched)
+                    is_cron = bool(re.search(r"Task Description:\s*Cron\b", raw_txt, re.I))
+                    tm = re.search(r"Task Description:\s*Timer:\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|h|hr|hrs)\b", raw_txt, re.I)
+                    timer_sec = None
+                    if tm:
+                        tv = float(tm.group(1))
+                        tu = tm.group(2).lower()
+                        timer_sec = tv * 3600 if tu.startswith("h") else (tv * 60 if tu.startswith("m") else tv)
+                    is_one_shot = (not is_cron) and (timer_sec is not None or bool(re.search(r"Task Description:\s*Timer\b", raw_txt, re.I)))
+                    started_bg[fid] = (fid.split("/")[-1], parse_iso_ts(cm.group(1)) if cm else None, prev_sched or is_cron or is_one_shot, is_one_shot, timer_sec)
             prev_sched = prev_daemon = False
 
         if t == "USER_INPUT" or obj.get("source") == "USER":
@@ -444,15 +459,18 @@ for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], 
     tdir = os.path.join(agy_brain, cid, ".system_generated", "tasks")
     lock_exists = os.path.exists(os.path.join(agy_root, "presence", f"{cid}.lock"))
     if not killed:
-        for short_id, st_ts, is_sched in open_bg:
+        for short_id, st_ts, is_sched, is_one_shot, timer_sec in open_bg:
             lp = os.path.join(tdir, f"{short_id}.log")
             lmt = os.path.getmtime(lp) if os.path.isfile(lp) else 0
-            if lmt > 0 and (NOW - lmt) <= 15 * 60:
+            lsz = os.path.getsize(lp) if os.path.isfile(lp) else 0
+            if (not is_one_shot) and lsz > 0 and lmt > 0 and (NOW - lmt) <= 15 * 60:
                 bg_ids.append(short_id)
                 bg_latest_mt = max(bg_latest_mt, lmt)
-            elif lock_exists and (NOW - (st_ts or tp_mt or 0)) <= (65 if is_sched else 20) * 60:
-                bg_ids.append(short_id)
-                bg_latest_mt = max(bg_latest_mt, lmt)
+            else:
+                win_sec = ((timer_sec if timer_sec is not None else 15 * 60) + 90) if is_one_shot else ((65 if is_sched else 20) * 60)
+                if lock_exists and (NOW - (st_ts or tp_mt or 0)) <= win_sec:
+                    bg_ids.append(short_id)
+                    bg_latest_mt = max(bg_latest_mt, lmt)
         if not bg_ids and open_bg:
             marker = f"brain/{cid}/"
             if any(marker in cmd for cmd in brain_proc_cmds):

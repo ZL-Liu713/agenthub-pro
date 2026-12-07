@@ -77,6 +77,8 @@ interface OpenBgTaskInfo {
   shortId: string;
   startedAtMs: number | null;
   isSchedule: boolean;
+  isOneShotTimer: boolean;
+  timerDurationMs: number | null;
 }
 
 interface AgyTranscriptInsight {
@@ -104,6 +106,17 @@ function parseCreatedAtMs(txt: string): number | null {
   if (!m) return null;
   const ms = Date.parse(m[1]);
   return Number.isNaN(ms) ? null : ms;
+}
+
+function parseTimerDurationMs(txt: string): number | null {
+  const m = txt.match(/Task Description:\s*Timer:\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|h|hr|hrs)\b/i);
+  if (!m) return null;
+  const val = Number.parseFloat(m[1]);
+  if (!Number.isFinite(val) || val < 0) return null;
+  const unit = m[2].toLowerCase();
+  if (unit.startsWith('h')) return Math.round(val * 3600_000);
+  if (unit.startsWith('m')) return Math.round(val * 60_000);
+  return Math.round(val * 1000);
 }
 
 function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | null {
@@ -167,6 +180,17 @@ function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | nu
               finishedBgShort.add(tid.split('/').pop() ?? tid);
             }
           }
+          // One-shot schedule timers emit SYSTEM_MESSAGE with sender=<cid>/task-<N> and custom Prompt (no "finished" text)
+          if (obj.type === 'SYSTEM_MESSAGE' && !/\bstill running\b/i.test(rawTxt)) {
+            for (const mSender of rawTxt.matchAll(/\bsender=([0-9a-f-]{8,}\/task-\d+)\b/gi)) {
+              const tid = mSender[1];
+              const info = startedBg.get(tid);
+              if (info?.isOneShotTimer) {
+                finishedBg.add(tid);
+                finishedBgShort.add(info.shortId);
+              }
+            }
+          }
           // Track active background task starts (only genuine RUNNING tool responses, excluding explicit daemons)
           if (obj.type === 'GENERIC' && obj.status === 'RUNNING') {
             const mStart = rawTxt.match(
@@ -175,11 +199,18 @@ function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | nu
             if (mStart && !prevPlannerHadDaemon) {
               const fullId = mStart[1];
               const shortId = fullId.split('/').pop() ?? fullId;
+              const isCron = /Task Description:\s*Cron\b/i.test(rawTxt);
+              const timerDurationMs = parseTimerDurationMs(rawTxt);
+              const isOneShotTimer =
+                !isCron && (timerDurationMs !== null || /Task Description:\s*Timer\b/i.test(rawTxt));
               startedBg.set(fullId, {
                 fullId,
                 shortId,
                 startedAtMs: parseCreatedAtMs(rawTxt),
-                isSchedule: prevPlannerHadSchedule || /\b(cron|timer|schedule)\b/i.test(rawTxt),
+                isSchedule:
+                  prevPlannerHadSchedule || isCron || isOneShotTimer || /\b(cron|timer|schedule)\b/i.test(rawTxt),
+                isOneShotTimer,
+                timerDurationMs,
               });
             }
           }
@@ -291,21 +322,28 @@ function detectActiveAgyBackgroundTask(params: {
     for (const t of openTasks) {
       const logPath = path.join(tasksDir, `${t.shortId}.log`);
       let logMtimeMs = 0;
+      let logSize = 0;
       try {
         if (fs.existsSync(logPath)) {
-          logMtimeMs = fs.statSync(logPath).mtimeMs;
+          const st = fs.statSync(logPath);
+          logMtimeMs = st.mtimeMs;
+          logSize = st.size;
         }
       } catch {
         // ignore
       }
-      if (logMtimeMs > 0 && nowMs - logMtimeMs <= logActiveWindowMs) {
+      if (!t.isOneShotTimer && logSize > 0 && logMtimeMs > 0 && nowMs - logMtimeMs <= logActiveWindowMs) {
         activeIds.add(t.shortId);
         if (logMtimeMs > latestLogMs) latestLogMs = logMtimeMs;
         continue;
       }
       // Freshly launched background task or schedule timer while session lock is held
       const refStartMs = t.startedAtMs ?? transcriptStatMs;
-      const startWindowMs = t.isSchedule ? 65 * 60_000 : 20 * 60_000;
+      const startWindowMs = t.isOneShotTimer
+        ? (t.timerDurationMs ?? 15 * 60_000) + 90_000
+        : t.isSchedule
+          ? 65 * 60_000
+          : 20 * 60_000;
       if (hasPresenceLock && refStartMs > 0 && nowMs - refStartMs <= startWindowMs) {
         activeIds.add(t.shortId);
         if (logMtimeMs > latestLogMs) latestLogMs = logMtimeMs;

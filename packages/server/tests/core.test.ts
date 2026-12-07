@@ -900,6 +900,84 @@ describe('Plan A: log error filtering, question detection, silent watchdog basel
     expect(s2?.status).toBe('completed');
     appDb.close();
   });
+
+  it('closes one-shot schedule timers on sender= SYSTEM_MESSAGE and expires cancelled timers after duration + 90s', () => {
+    const tmpHome = makeTempHome();
+    const agyDir = path.join(tmpHome, '.gemini', 'antigravity-cli');
+    const cidFired = '3d1d3df4-0000-4000-8000-000000000825';
+    const cidExpired = '3d1d3df4-0000-4000-8000-000000000826';
+    fs.mkdirSync(path.join(agyDir, 'presence'), { recursive: true });
+    fs.writeFileSync(path.join(agyDir, 'presence', `${cidFired}.lock`), '');
+    fs.writeFileSync(path.join(agyDir, 'presence', `${cidExpired}.lock`), '');
+
+    const sumDb = createDatabase(path.join(agyDir, 'conversation_summaries.db'));
+    sumDb.db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT,
+        workspace_uris TEXT, status TEXT, source TEXT, project_id TEXT,
+        agent_name TEXT, not_fully_idle INTEGER, killed INTEGER, last_user_input_time TEXT
+      );
+    `);
+    const fiveMinAgoIso = new Date(Date.now() - 5 * 60_000).toISOString();
+    sumDb.db
+      .prepare(
+        `INSERT INTO conversation_summaries VALUES
+          (?, '定时器已触发会话', 'p', 6, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'cli', 'p1', 'agy', 0, 0, ?),
+          (?, '定时器过期未回调会话', 'p', 6, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'cli', 'p1', 'agy', 0, 0, ?)`
+      )
+      .run(cidFired, fiveMinAgoIso, tmpHome, fiveMinAgoIso, cidExpired, fiveMinAgoIso, tmpHome, fiveMinAgoIso);
+    sumDb.close();
+
+    const setup = (cid: string, taskShort: string, lines: object[]) => {
+      const logDir = path.join(agyDir, 'brain', cid, '.system_generated', 'logs');
+      const tasksDir = path.join(agyDir, 'brain', cid, '.system_generated', 'tasks');
+      fs.mkdirSync(logDir, { recursive: true });
+      fs.mkdirSync(tasksDir, { recursive: true });
+      // Empty 0-byte timer log created 5 min ago
+      const lp = path.join(tasksDir, `${taskShort}.log`);
+      fs.writeFileSync(lp, '');
+      const past = new Date(Date.now() - 5 * 60_000);
+      fs.utimesSync(lp, past, past);
+      const tp = path.join(logDir, 'transcript.jsonl');
+      fs.writeFileSync(tp, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+      fs.utimesSync(tp, past, past);
+    };
+
+    // Case 1: One-shot Timer: 30s fired via SYSTEM_MESSAGE sender= (without "finished" text) -> completed
+    setup(cidFired, 'task-825', [
+      { type: 'PLANNER_RESPONSE', status: 'DONE', created_at: fiveMinAgoIso, tool_calls: [{ name: 'schedule' }] },
+      {
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content: `Created At: ${fiveMinAgoIso}\nTool is running as a background task with task id: ${cidFired}/task-825\nTask Description: Timer: 30s, Prompt: Check release`,
+      },
+      {
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `[Message] timestamp=${fiveMinAgoIso} sender=${cidFired}/task-825 priority=MESSAGE_PRIORITY_HIGH content=Check release`,
+      },
+      { type: 'PLANNER_RESPONSE', status: 'DONE', created_at: fiveMinAgoIso, content: '已核验发布上线完成。' },
+    ]);
+
+    // Case 2: One-shot Timer: 30s cancelled silently 5 min ago (> 30s + 90s) -> completed (not stuck for 65 min!)
+    setup(cidExpired, 'task-826', [
+      { type: 'PLANNER_RESPONSE', status: 'DONE', created_at: fiveMinAgoIso, tool_calls: [{ name: 'schedule' }] },
+      {
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content: `Created At: ${fiveMinAgoIso}\nTool is running as a background task with task id: ${cidExpired}/task-826\nTask Description: Timer: 30s, Prompt: Wait check`,
+      },
+      { type: 'PLANNER_RESPONSE', status: 'DONE', created_at: fiveMinAgoIso, content: '已提前完成。' },
+    ]);
+
+    const appDb = createDatabase(':memory:');
+    const svc = new SessionService(appDb, tmpHome);
+    const res = svc.refreshFast();
+    expect(res.sessions.find((s) => s.externalId === cidFired)?.status).toBe('completed');
+    expect(res.sessions.find((s) => s.externalId === cidExpired)?.status).toBe('completed');
+    appDb.close();
+  });
 });
 
 describe('RemoteHostService validation, config persistence & session isolation', () => {
