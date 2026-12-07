@@ -565,11 +565,246 @@ function readRecentBotmuxUsage(homeDir: string): Map<string, BotmuxUsageMeta> {
   return map;
 }
 
+const CODEX_HELPER_CHILD_RE = /codex-code-mode|app-server/i;
+const INJECTED_CODEX_USER_RE =
+  /^\s*(?:<environment_context>|<permissions\b|<user_instructions>|<collaboration_mode>|#\s*AGENTS\.md\b|<turn_aborted>)/i;
+
+function cleanCodexSnippet(raw: string, maxLen = 260): string {
+  if (!raw) return '';
+  let s = raw
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+  const um = s.match(/<user_message>([\s\S]*?)<\/user_message>/i);
+  if (um && um[1].trim()) {
+    s = um[1];
+  }
+  s = s.replace(
+    /<(?:session_id|botmux_formatting|botmux_reminder|message_location|sender|mentions|botmux_routing)>[\s\S]*?<\/(?:session_id|botmux_formatting|botmux_reminder|message_location|sender|mentions|botmux_routing)>/gi,
+    ''
+  );
+  return cleanSnippet(s, maxLen);
+}
+
+export function findCodexLockStates(
+  psStdout: string,
+  lsofStdout: string
+): { lockedTids: Set<string>; taskChildTids: Set<string> } {
+  const lockedTids = new Set<string>();
+  const taskChildTids = new Set<string>();
+  if (!lsofStdout) return { lockedTids, taskChildTids };
+
+  const activeParentPids = new Set<number>();
+  if (psStdout) {
+    interface ProcEntry {
+      pid: number;
+      ppid: number;
+      tty: string;
+      stat: string;
+      args: string;
+    }
+    const byPid = new Map<number, ProcEntry>();
+    const childrenByPpid = new Map<number, ProcEntry[]>();
+    for (const raw of psStdout.split('\n')) {
+      const m = raw.trim().match(/^(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/);
+      if (!m) continue;
+      const entry: ProcEntry = {
+        pid: Number(m[1]),
+        ppid: Number(m[2]),
+        tty: m[3],
+        stat: m[4],
+        args: m[5],
+      };
+      byPid.set(entry.pid, entry);
+      const list = childrenByPpid.get(entry.ppid);
+      if (list) list.push(entry);
+      else childrenByPpid.set(entry.ppid, [entry]);
+    }
+    for (const [pid, parent] of byPid) {
+      const kids = childrenByPpid.get(pid);
+      if (!kids || kids.length === 0) continue;
+      if (
+        kids.some(
+          (child) => isActiveAgyTaskChild(parent, child) && !CODEX_HELPER_CHILD_RE.test(child.args)
+        )
+      ) {
+        activeParentPids.add(pid);
+      }
+    }
+  }
+
+  let currentPid = -1;
+  for (const line of lsofStdout.split('\n')) {
+    if (line.startsWith('p')) {
+      currentPid = Number(line.slice(1).trim());
+    } else if (line.startsWith('n') && currentPid > 0) {
+      const lm = line.slice(1).trim().match(/\/thread-writer-locks\/([0-9a-f-]{8,})\.lock$/i);
+      if (lm) {
+        lockedTids.add(lm[1]);
+        if (activeParentPids.has(currentPid)) {
+          taskChildTids.add(lm[1]);
+        }
+      }
+    }
+  }
+  return { lockedTids, taskChildTids };
+}
+
+export interface CodexRolloutTail {
+  lastReply: string | null;
+  lastUser: string | null;
+  lastTool: string | null;
+  lastToolMs: number | null;
+  turnOpen: boolean | null;
+}
+
+export function parseCodexRolloutTail(lines: string[]): CodexRolloutTail {
+  let lastReply: string | null = null;
+  let lastUser: string | null = null;
+  let lastTool: string | null = null;
+  let lastToolMs: number | null = null;
+  let turnOpen: boolean | null = null;
+
+  for (const line of lines) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const obj = JSON.parse(line) as {
+        timestamp?: string;
+        type?: string;
+        payload?: {
+          type?: string;
+          role?: string;
+          name?: string;
+          message?: string;
+          last_agent_message?: string;
+          content?: Array<{ text?: string }>;
+        };
+      };
+      const ot = obj.type;
+      const p = obj.payload;
+      if (!p || typeof p !== 'object') continue;
+      const pt = p.type;
+      if (ot === 'event_msg') {
+        if (pt === 'task_started' || pt === 'turn_started') {
+          turnOpen = true;
+        } else if (pt === 'task_complete' || pt === 'turn_complete' || pt === 'turn_aborted') {
+          turnOpen = false;
+          if (typeof p.last_agent_message === 'string' && p.last_agent_message.trim()) {
+            lastReply = cleanCodexSnippet(p.last_agent_message, 240);
+          }
+        } else if (pt === 'agent_message' && typeof p.message === 'string' && p.message.trim()) {
+          lastReply = cleanCodexSnippet(p.message, 240);
+        } else if (
+          pt === 'user_message' &&
+          typeof p.message === 'string' &&
+          p.message.trim() &&
+          !INJECTED_CODEX_USER_RE.test(p.message)
+        ) {
+          const cleaned = cleanCodexSnippet(p.message, 220);
+          if (cleaned) lastUser = cleaned;
+        }
+      } else if (ot === 'response_item') {
+        if (pt === 'message' && Array.isArray(p.content)) {
+          const rawTxt = p.content
+            .map((c) => (typeof c?.text === 'string' ? c.text : ''))
+            .filter((t) => t.trim().length > 0)
+            .join('\n')
+            .trim();
+          if (!rawTxt) continue;
+          if (p.role === 'assistant') {
+            lastReply = cleanCodexSnippet(rawTxt, 240);
+          } else if (p.role === 'user' && !INJECTED_CODEX_USER_RE.test(rawTxt)) {
+            const cleaned = cleanCodexSnippet(rawTxt, 220);
+            if (cleaned) lastUser = cleaned;
+          }
+        } else if ((pt === 'custom_tool_call' || pt === 'function_call') && p.name) {
+          lastTool = String(p.name).trim();
+          const parsedTs = obj.timestamp ? Date.parse(obj.timestamp) : NaN;
+          lastToolMs = Number.isNaN(parsedTs) ? null : parsedTs;
+        }
+      }
+    } catch {
+      // ignore malformed lines
+    }
+  }
+  return { lastReply, lastUser, lastTool, lastToolMs, turnOpen };
+}
+
+export function classifyCodexSessionStatus(params: {
+  ageMin: number;
+  stalledMin: number;
+  turnStatus: string | null;
+  turnCompletedMs: number | null;
+  rolloutMtimeMs: number;
+  rolloutTurnOpen: boolean | null;
+  isLocked: boolean;
+  hasLiveTaskChild: boolean;
+}): SessionStatus {
+  const {
+    ageMin,
+    stalledMin,
+    turnStatus,
+    turnCompletedMs,
+    rolloutMtimeMs,
+    rolloutTurnOpen,
+    isLocked,
+    hasLiveTaskChild,
+  } = params;
+  const activeWin = Math.max(stalledMin, 15);
+  if (turnStatus === 'inProgress' && turnCompletedMs === null && (isLocked || ageMin <= activeWin)) {
+    if (ageMin <= activeWin || (isLocked && hasLiveTaskChild)) return 'running';
+    if (ageMin <= 120) return 'stalled';
+    return 'idle';
+  }
+  if (turnStatus === 'failed' && ageMin <= 180) {
+    return 'errored';
+  }
+  if (turnStatus === 'completed' || turnStatus === 'interrupted') {
+    if (
+      turnCompletedMs !== null &&
+      rolloutMtimeMs > turnCompletedMs + 3000 &&
+      ageMin <= 1.5 &&
+      rolloutTurnOpen === true
+    ) {
+      return 'running';
+    }
+    return ageMin <= 1440 ? 'completed' : 'idle';
+  }
+  if (rolloutTurnOpen === true && (isLocked || ageMin <= 10) && ageMin <= activeWin) {
+    return 'running';
+  }
+  if (rolloutTurnOpen === false) {
+    return ageMin <= 1440 ? 'completed' : 'idle';
+  }
+  if (ageMin <= 3) return 'running';
+  return ageMin <= 1440 ? 'completed' : 'idle';
+}
+
+function findLatestNumericSqlite(dir: string, prefix: string): string | null {
+  if (!fs.existsSync(dir)) return null;
+  try {
+    const re = new RegExp(`^${prefix}_(\\d+)\\.sqlite$`);
+    const matches = fs
+      .readdirSync(dir)
+      .map((name) => {
+        const m = name.match(re);
+        return m ? { name, num: Number(m[1]) } : null;
+      })
+      .filter((x): x is { name: string; num: number } => x !== null)
+      .sort((a, b) => b.num - a.num);
+    return matches.length > 0 ? path.join(dir, matches[0].name) : null;
+  } catch {
+    return null;
+  }
+}
+
 export class SessionService {
   private lastRefreshMs = 0;
   private lastFingerprint = '';
   private cachedLiveProcCommands: string[] = [];
   private cachedLiveTaskChildCids = new Set<string>();
+  private cachedCodexLockedTids = new Set<string>();
+  private cachedCodexTaskChildTids = new Set<string>();
 
   constructor(
     private readonly appDb: AppDatabase,
@@ -784,7 +1019,7 @@ export class SessionService {
     const stalledMin = Math.max(settings.stalledSessionThresholdMin, 10);
     const collected: AgentSession[] = [
       ...this.collectAgySessions(stalledMin),
-      ...this.collectCodexSessions(),
+      ...this.collectCodexSessions(stalledMin),
       ...this.collectOrcaWorkspaces(),
     ];
     const changed = this.persistCollected(collected, ['agy', 'codex', 'orca']);
@@ -799,17 +1034,21 @@ export class SessionService {
     const settings = this.appDb.getSettings();
     const stalledMin = Math.max(settings.stalledSessionThresholdMin, 10);
     const presenceDir = path.join(this.homeDir, '.gemini', 'antigravity-cli', 'presence');
+    const codexLockDir = path.join(this.homeDir, '.codex', 'thread-writer-locks');
     let lockFiles: string[] = [];
-    try {
-      if (fs.existsSync(presenceDir)) {
-        lockFiles = fs
-          .readdirSync(presenceDir)
-          .filter((f) => f.endsWith('.lock'))
-          .slice(0, 200)
-          .map((f) => path.join(presenceDir, f));
+    for (const dir of [presenceDir, codexLockDir]) {
+      try {
+        if (fs.existsSync(dir)) {
+          const found = fs
+            .readdirSync(dir)
+            .filter((f) => f.endsWith('.lock') && !f.startsWith('.'))
+            .slice(0, 150)
+            .map((f) => path.join(dir, f));
+          lockFiles = lockFiles.concat(found);
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
     const [botmuxSessions, psRes, lsofRes] = await Promise.all([
       this.collectBotmuxSessions(),
@@ -825,10 +1064,15 @@ export class SessionService {
       this.cachedLiveTaskChildCids = lsofRes.stdout
         ? findAgyCidsWithTaskChildren(psRes.stdout, lsofRes.stdout)
         : new Set<string>();
+      const codexLocks = lsofRes.stdout
+        ? findCodexLockStates(psRes.stdout, lsofRes.stdout)
+        : { lockedTids: new Set<string>(), taskChildTids: new Set<string>() };
+      this.cachedCodexLockedTids = codexLocks.lockedTids;
+      this.cachedCodexTaskChildTids = codexLocks.taskChildTids;
     }
     const collected: AgentSession[] = [
       ...this.collectAgySessions(stalledMin),
-      ...this.collectCodexSessions(),
+      ...this.collectCodexSessions(stalledMin),
       ...botmuxSessions,
       ...this.collectOrcaWorkspaces(),
     ];
@@ -1041,54 +1285,196 @@ export class SessionService {
     return results;
   }
 
-  private collectCodexSessions(): AgentSession[] {
-    const dbPath = path.join(this.homeDir, '.codex', 'state_5.sqlite');
+  private collectCodexSessions(stalledMin = 15): AgentSession[] {
+    const codexDir = path.join(this.homeDir, '.codex');
+    const dbPath =
+      findLatestNumericSqlite(codexDir, 'state') ?? path.join(codexDir, 'state_5.sqlite');
     const ro = openReadOnlySqlite(dbPath);
     if (!ro) return [];
+    const histPath = findLatestNumericSqlite(codexDir, 'thread_history');
+    const histRo = histPath ? openReadOnlySqlite(histPath) : null;
+    const histStmt = (() => {
+      if (!histRo) return null;
+      try {
+        return histRo.prepare(
+          'SELECT status, started_at, completed_at FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1'
+        );
+      } catch {
+        return null;
+      }
+    })();
+
+    const lastPromptBySid = new Map<string, { tsMs: number; text: string }>();
+    const historyJsonl = path.join(codexDir, 'history.jsonl');
+    if (fs.existsSync(historyJsonl)) {
+      for (const hline of readLogTail(historyJsonl, 80, 65_536)) {
+        if (!hline.startsWith('{')) continue;
+        try {
+          const ho = JSON.parse(hline) as { session_id?: string; ts?: number; text?: string };
+          if (!ho.session_id || !ho.text) continue;
+          const txt = cleanCodexSnippet(ho.text, 220);
+          if (!txt) continue;
+          const tsMs = typeof ho.ts === 'number' ? (ho.ts > 1e12 ? ho.ts : ho.ts * 1000) : 0;
+          const prev = lastPromptBySid.get(ho.session_id);
+          if (!prev || tsMs >= prev.tsMs) {
+            lastPromptBySid.set(ho.session_id, { tsMs, text: txt });
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
     const results: AgentSession[] = [];
     const nowMs = Date.now();
     try {
+      const colRows = ro.prepare('PRAGMA table_info(threads)').all() as Array<{ name: string }>;
+      const cols = new Set(colRows.map((c) => c.name));
+      const wanted = [
+        'id',
+        'name',
+        'title',
+        'preview',
+        'first_user_message',
+        'cwd',
+        'model',
+        'reasoning_effort',
+        'tokens_used',
+        'git_branch',
+        'updated_at_ms',
+        'updated_at',
+        'rollout_path',
+        'source',
+        'archived',
+      ].filter((c) => cols.has(c));
+      if (!wanted.includes('id')) return [];
+      const whereSql = cols.has('archived') ? 'WHERE COALESCE(archived, 0) = 0' : '';
+      const orderSql =
+        cols.has('updated_at_ms') && cols.has('updated_at')
+          ? 'COALESCE(updated_at_ms, updated_at * 1000)'
+          : cols.has('updated_at_ms')
+            ? 'updated_at_ms'
+            : 'updated_at';
       const rows = ro
-        .prepare(
-          `SELECT id, title, preview, first_user_message, cwd, model, reasoning_effort,
-                  tokens_used, git_branch, updated_at_ms, updated_at, source, archived
-           FROM threads
-           WHERE archived = 0
-           ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC
-           LIMIT 120`
-        )
+        .prepare(`SELECT ${wanted.join(', ')} FROM threads ${whereSql} ORDER BY ${orderSql} DESC LIMIT 120`)
         .all() as Array<Record<string, unknown>>;
 
       for (const r of rows) {
         const extId = String(r.id);
-        const ms = Number(r.updated_at_ms || Number(r.updated_at || 0) * 1000) || nowMs;
-        const lastActivityAt = new Date(ms).toISOString();
-        const ageMin = (nowMs - ms) / 60_000;
-        const status: SessionStatus =
-          ageMin <= 1 ? 'running' : ageMin <= 1440 ? 'completed' : 'idle';
+        const dbMs = Number(r.updated_at_ms || Number(r.updated_at || 0) * 1000) || nowMs;
+        let rolloutPath: string | null = null;
+        if (typeof r.rollout_path === 'string' && r.rollout_path) {
+          if (fs.existsSync(r.rollout_path)) {
+            rolloutPath = r.rollout_path;
+          } else {
+            const idx = r.rollout_path.indexOf('/sessions/');
+            if (idx !== -1) {
+              const remapped = path.join(codexDir, r.rollout_path.slice(idx + 1));
+              if (fs.existsSync(remapped)) rolloutPath = remapped;
+            }
+          }
+        }
+        let rolloutMtimeMs = 0;
+        if (rolloutPath) {
+          try {
+            rolloutMtimeMs = fs.statSync(rolloutPath).mtimeMs;
+          } catch {
+            // ignore
+          }
+        }
+        const effectiveMs = Math.max(dbMs, rolloutMtimeMs);
+        const lastActivityAt = new Date(effectiveMs).toISOString();
+        const ageMin = Math.max(0, (nowMs - effectiveMs) / 60_000);
+        const isLocked = this.cachedCodexLockedTids.has(extId);
+        const hasLiveTaskChild = this.cachedCodexTaskChildTids.has(extId);
+
+        let turnStatus: string | null = null;
+        let turnStartedMs: number | null = null;
+        let turnCompletedMs: number | null = null;
+        if (histStmt && (ageMin <= 36 * 60 || isLocked)) {
+          try {
+            const tr = histStmt.get(extId) as
+              | { status?: string; started_at?: number | null; completed_at?: number | null }
+              | undefined;
+            if (tr) {
+              turnStatus = tr.status ? String(tr.status) : null;
+              if (typeof tr.started_at === 'number') {
+                turnStartedMs = tr.started_at > 1e12 ? tr.started_at : tr.started_at * 1000;
+              }
+              if (typeof tr.completed_at === 'number') {
+                turnCompletedMs = tr.completed_at > 1e12 ? tr.completed_at : tr.completed_at * 1000;
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+
+        let tail: CodexRolloutTail | null = null;
+        if (rolloutPath && (ageMin <= 24 * 60 || turnStatus === 'inProgress' || isLocked)) {
+          tail = parseCodexRolloutTail(readLogTail(rolloutPath, 100, 180_000));
+        }
+        const histPrompt = lastPromptBySid.get(extId);
+        const lastUser = tail?.lastUser ?? histPrompt?.text ?? null;
+
+        const status = classifyCodexSessionStatus({
+          ageMin,
+          stalledMin,
+          turnStatus,
+          turnCompletedMs,
+          rolloutMtimeMs,
+          rolloutTurnOpen: tail?.turnOpen ?? null,
+          isLocked,
+          hasLiveTaskChild,
+        });
+
+        const cleanName = typeof r.name === 'string' ? cleanCodexSnippet(r.name, 120) : '';
         const rawTitle = String(r.title || r.first_user_message || r.preview || extId);
-        const title = (cleanSnippet(rawTitle, 110) || 'Codex 会话').slice(0, 120);
-        const preview = cleanSnippet(String(r.preview || r.first_user_message || ''), 280);
+        const title = (cleanName || cleanCodexSnippet(rawTitle, 110) || 'Codex 会话').slice(0, 120);
+        const basePreview =
+          tail?.lastReply ||
+          lastUser ||
+          cleanCodexSnippet(String(r.preview || r.first_user_message || ''), 240);
+        const recentTool =
+          tail?.lastTool && (tail.lastToolMs === null || nowMs - tail.lastToolMs <= 10 * 60_000)
+            ? tail.lastTool
+            : null;
+        const preview =
+          status === 'running'
+            ? recentTool
+              ? `正在调用 ${recentTool} | ${basePreview}`
+              : basePreview
+                ? `执行中 | ${basePreview}`
+                : '正在执行中...'
+            : basePreview;
+        const userInputMs = turnStartedMs ?? (histPrompt && histPrompt.tsMs > 0 ? histPrompt.tsMs : effectiveMs);
+
         results.push({
           id: `codex:${extId}`,
           runtime: 'codex',
           externalId: extId,
           title,
-          preview,
+          preview: preview.slice(0, 280),
           workspacePath: (r.cwd as string | null) ?? null,
           status,
           model: r.model
             ? `${String(r.model)}${r.reasoning_effort ? ` (${String(r.reasoning_effort)})` : ''}`
             : 'Codex',
           gitBranch: (r.git_branch as string | null) ?? null,
-          stepCount: 0,
+          stepCount: 2,
           tokensUsed: Number(r.tokens_used ?? 0),
           lastActivityAt,
-          lastUserInputAt: lastActivityAt,
+          lastUserInputAt: new Date(userInputMs).toISOString(),
           linkedTaskId: null,
           sourceMeta: {
             source: r.source ?? 'codex',
             readOnly: true,
+            turnStatus,
+            locked: isLocked,
+            lastReply: tail?.lastReply ?? null,
+            activeTools: status === 'running' && recentTool ? [recentTool] : [],
+            transcriptPath: rolloutPath,
+            transcriptFormat: rolloutPath ? 'codex_jsonl' : null,
           },
         });
       }
@@ -1096,6 +1482,7 @@ export class SessionService {
       // ignore
     } finally {
       ro.close();
+      histRo?.close();
     }
     return results;
   }
@@ -1308,10 +1695,64 @@ export class SessionService {
       typeof transcriptPath === 'string' &&
       fs.existsSync(transcriptPath)
     ) {
-      const lines = readLogTail(transcriptPath, 50, 131_072);
+      const lines = readLogTail(transcriptPath, 60, 150_000);
+      const isCodexJsonl = session.sourceMeta.transcriptFormat === 'codex_jsonl';
       for (const line of lines) {
         if (!line.startsWith('{')) continue;
         try {
+          if (isCodexJsonl) {
+            const co = JSON.parse(line) as {
+              timestamp?: string;
+              type?: string;
+              payload?: {
+                type?: string;
+                role?: string;
+                name?: string;
+                message?: string;
+                last_agent_message?: string;
+                content?: Array<{ text?: string }>;
+              };
+            };
+            const timeTag = co.timestamp
+              ? new Date(co.timestamp).toLocaleTimeString('zh-CN', { hour12: false })
+              : '';
+            const p = co.payload;
+            if (!p || typeof p !== 'object') continue;
+            if (co.type === 'event_msg') {
+              if (
+                p.type === 'user_message' &&
+                typeof p.message === 'string' &&
+                !INJECTED_CODEX_USER_RE.test(p.message)
+              ) {
+                const txt = cleanCodexSnippet(p.message, 280);
+                if (txt) recentTranscript.push(`[${timeTag} 你] ${txt}`);
+              } else if (p.type === 'agent_message' || p.type === 'task_complete') {
+                const msg = p.message || p.last_agent_message;
+                if (typeof msg === 'string') {
+                  const txt = cleanCodexSnippet(msg, 340);
+                  if (txt) recentTranscript.push(`[${timeTag} 助手] ${txt}`);
+                }
+              }
+            } else if (co.type === 'response_item') {
+              if (p.type === 'message' && Array.isArray(p.content)) {
+                const rawTxt = p.content
+                  .map((c) => (typeof c?.text === 'string' ? c.text : ''))
+                  .filter((t) => t.trim().length > 0)
+                  .join('\n')
+                  .trim();
+                if (p.role === 'user' && rawTxt && !INJECTED_CODEX_USER_RE.test(rawTxt)) {
+                  const txt = cleanCodexSnippet(rawTxt, 280);
+                  if (txt) recentTranscript.push(`[${timeTag} 你] ${txt}`);
+                } else if (p.role === 'assistant' && rawTxt) {
+                  const txt = cleanCodexSnippet(rawTxt, 340);
+                  if (txt) recentTranscript.push(`[${timeTag} 助手] ${txt}`);
+                }
+              } else if ((p.type === 'custom_tool_call' || p.type === 'function_call') && p.name) {
+                recentTranscript.push(`[${timeTag} 工具] ${p.name}`);
+              }
+            }
+            continue;
+          }
           const obj = JSON.parse(line) as {
             role?: string;
             source?: string;
@@ -1344,6 +1785,12 @@ export class SessionService {
       }
     }
 
-    return { session, recentTranscript: recentTranscript.slice(-16) };
+    const dedupedTranscript: string[] = [];
+    for (const line of recentTranscript) {
+      if (dedupedTranscript.length === 0 || dedupedTranscript[dedupedTranscript.length - 1] !== line) {
+        dedupedTranscript.push(line);
+      }
+    }
+    return { session, recentTranscript: dedupedTranscript.slice(-16) };
   }
 }

@@ -18,6 +18,9 @@ import {
   isActiveAgyTaskChild,
   findAgyCidsWithTaskChildren,
   detectActiveAgyBackgroundTask,
+  classifyCodexSessionStatus,
+  parseCodexRolloutTail,
+  findCodexLockStates,
 } from '../src/services/sessionService.js';
 import { RemoteHostService, isValidRemoteTarget } from '../src/services/remoteHostService.js';
 import { countRecentErrorLines } from '../src/utils/exec.js';
@@ -1243,6 +1246,206 @@ describe('RemoteHostService validation, config persistence & session isolation',
 
     expect(remote.deleteConfig(cfg.id)).toBe(true);
     expect(sessions.list().find((s) => s.hostId === cfg.id)).toBeUndefined();
+    appDb.close();
+  });
+});
+
+describe('Codex session liveness, thread naming & rollout transcript parsing', () => {
+  it('keeps inProgress Codex turns running across >1m thinking/tool gaps without stale crash false positives', () => {
+    // 2.5m silent gap during an active inProgress turn -> MUST stay running (fixes 1m flicker bug)
+    expect(
+      classifyCodexSessionStatus({
+        ageMin: 2.5,
+        stalledMin: 15,
+        turnStatus: 'inProgress',
+        turnCompletedMs: null,
+        rolloutMtimeMs: 0,
+        rolloutTurnOpen: null,
+        isLocked: true,
+        hasLiveTaskChild: false,
+      })
+    ).toBe('running');
+
+    // 25m silent exec child while locked -> stays running
+    expect(
+      classifyCodexSessionStatus({
+        ageMin: 25,
+        stalledMin: 15,
+        turnStatus: 'inProgress',
+        turnCompletedMs: null,
+        rolloutMtimeMs: 0,
+        rolloutTurnOpen: null,
+        isLocked: true,
+        hasLiveTaskChild: true,
+      })
+    ).toBe('running');
+
+    // 25m stalled while locked without live child -> stalled
+    expect(
+      classifyCodexSessionStatus({
+        ageMin: 25,
+        stalledMin: 15,
+        turnStatus: 'inProgress',
+        turnCompletedMs: null,
+        rolloutMtimeMs: 0,
+        rolloutTurnOpen: null,
+        isLocked: true,
+        hasLiveTaskChild: false,
+      })
+    ).toBe('stalled');
+
+    // Old crashed inProgress turn (unlocked, 45m old) -> completed (no false positive)
+    expect(
+      classifyCodexSessionStatus({
+        ageMin: 45,
+        stalledMin: 15,
+        turnStatus: 'inProgress',
+        turnCompletedMs: null,
+        rolloutMtimeMs: 0,
+        rolloutTurnOpen: null,
+        isLocked: false,
+        hasLiveTaskChild: false,
+      })
+    ).toBe('completed');
+
+    // Completed turn flips immediately without 60s tail drag
+    const now = Date.now();
+    expect(
+      classifyCodexSessionStatus({
+        ageMin: 0.2,
+        stalledMin: 15,
+        turnStatus: 'completed',
+        turnCompletedMs: now - 12_000,
+        rolloutMtimeMs: now - 12_000,
+        rolloutTurnOpen: false,
+        isLocked: true,
+        hasLiveTaskChild: false,
+      })
+    ).toBe('completed');
+
+    // Lock state helper excludes codex-code-mode helper children & .coordination.lock
+    const tidA = '01a10000-0000-7000-8000-000000000001';
+    const tidB = '01a10000-0000-7000-8000-000000000002';
+    const psOut = [
+      '  PID  PPID TTY   STAT COMMAND',
+      ' 1700     1 ?     Ssl  /bin/codex app-server --managed-daemon',
+      ' 1701  1700 ?     Sl   /bin/codex-code-mode-host --listen grpc+stdio://',
+      ' 2900     1 pts/4 Sl+  /bin/codex --yolo',
+      ' 2901  2900 pts/9 Ss+  bash -c python3 eval.py',
+    ].join('\n');
+    const lsofOut = [
+      'p1700',
+      'n/home/demo/.codex/thread-writer-locks/.coordination.lock',
+      `n/home/demo/.codex/thread-writer-locks/${tidB}.lock`,
+      'p2900',
+      `n/home/demo/.codex/thread-writer-locks/${tidA}.lock`,
+    ].join('\n');
+    const locks = findCodexLockStates(psOut, lsofOut);
+    expect(locks.lockedTids.has(tidA)).toBe(true);
+    expect(locks.lockedTids.has(tidB)).toBe(true);
+    expect(locks.taskChildTids.has(tidA)).toBe(true);
+    expect(locks.taskChildTids.has(tidB)).toBe(false);
+  });
+
+  it('prefers threads.name, reads rollout tail & thread_history inProgress, and exposes codex_jsonl transcript', () => {
+    const tmpHome = makeTempHome();
+    const codexDir = path.join(tmpHome, '.codex');
+    const sessDir = path.join(codexDir, 'sessions', '2026', '12', '07');
+    fs.mkdirSync(sessDir, { recursive: true });
+
+    const tid = '01a29999-1111-7222-8333-444455556666';
+    const rolloutPath = path.join(sessDir, `rollout-2026-12-07T10-00-00-${tid}.jsonl`);
+    const twoMinAgoMs = Date.now() - 130_000;
+    const twoMinAgoIso = new Date(twoMinAgoMs).toISOString();
+    const rolloutLines = [
+      { timestamp: twoMinAgoIso, type: 'event_msg', payload: { type: 'task_started' } },
+      {
+        timestamp: twoMinAgoIso,
+        type: 'response_item',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>ignored</environment_context>' }] },
+      },
+      {
+        timestamp: twoMinAgoIso,
+        type: 'response_item',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Verify the latest spreadsheet rule mapping' }] },
+      },
+      {
+        timestamp: twoMinAgoIso,
+        type: 'response_item',
+        payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Found 213 paired rows; checking original rule records next.' }] },
+      },
+      {
+        timestamp: twoMinAgoIso,
+        type: 'response_item',
+        payload: { type: 'custom_tool_call', name: 'exec' },
+      },
+    ];
+    fs.writeFileSync(rolloutPath, rolloutLines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    fs.utimesSync(rolloutPath, new Date(twoMinAgoMs), new Date(twoMinAgoMs));
+
+    const parsed = parseCodexRolloutTail(rolloutLines.map((l) => JSON.stringify(l)));
+    expect(parsed.turnOpen).toBe(true);
+    expect(parsed.lastTool).toBe('exec');
+    expect(parsed.lastUser).toBe('Verify the latest spreadsheet rule mapping');
+    expect(parsed.lastReply).toContain('Found 213 paired rows');
+
+    const stateDb = createDatabase(path.join(codexDir, 'state_5.sqlite'));
+    stateDb.db.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        name TEXT,
+        title TEXT,
+        preview TEXT,
+        first_user_message TEXT,
+        cwd TEXT,
+        model TEXT,
+        reasoning_effort TEXT,
+        tokens_used INTEGER,
+        git_branch TEXT,
+        updated_at INTEGER,
+        updated_at_ms INTEGER,
+        rollout_path TEXT,
+        source TEXT,
+        archived INTEGER DEFAULT 0
+      );
+    `);
+    stateDb.db
+      .prepare(
+        `INSERT INTO threads VALUES (?, 'Rule Audit Thread', 'Old first prompt from last month', 'Old first prompt from last month', 'Old first prompt from last month', ?, 'gpt-5', 'high', 42000, 'main', ?, ?, ?, 'cli', 0)`
+      )
+      .run(tid, tmpHome, Math.floor(twoMinAgoMs / 1000), twoMinAgoMs, rolloutPath);
+    stateDb.close();
+
+    const histDb = createDatabase(path.join(codexDir, 'thread_history_1.sqlite'));
+    histDb.db.exec(`
+      CREATE TABLE thread_turns (
+        thread_id TEXT,
+        turn_id TEXT,
+        rollout_ordinal INTEGER,
+        status TEXT,
+        started_at INTEGER,
+        completed_at INTEGER
+      );
+    `);
+    histDb.db
+      .prepare(`INSERT INTO thread_turns VALUES (?, 'turn-1', 10, 'inProgress', ?, NULL)`)
+      .run(tid, Math.floor((twoMinAgoMs - 60_000) / 1000));
+    histDb.close();
+
+    const appDb = createDatabase(':memory:');
+    const svc = new SessionService(appDb, tmpHome);
+    const { sessions } = svc.refreshFast();
+    const s = sessions.find((x) => x.externalId === tid);
+    expect(s?.status).toBe('running');
+    expect(s?.title).toBe('Rule Audit Thread');
+    expect(s?.preview).toContain('正在调用 exec');
+    expect(s?.preview).toContain('Found 213 paired rows');
+    expect(s?.sourceMeta.transcriptFormat).toBe('codex_jsonl');
+
+    const detail = svc.getDetail(`codex:${tid}`);
+    expect(detail?.recentTranscript.some((l) => l.includes('你] Verify the latest spreadsheet'))).toBe(true);
+    expect(detail?.recentTranscript.some((l) => l.includes('助手] Found 213 paired rows'))).toBe(true);
+    expect(detail?.recentTranscript.some((l) => l.includes('工具] exec'))).toBe(true);
     appDb.close();
   });
 });

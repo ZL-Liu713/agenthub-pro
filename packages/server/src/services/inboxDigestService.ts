@@ -458,14 +458,17 @@ export class InboxDigestService {
       }
     }
 
-    const runtimePills: InboxRuntimePill[] = runtimes.map((rt) => ({
-      id: rt.id,
-      name: rt.name,
-      health: rt.health,
-      runningSessions: runningCountByRuntime.get(rt.id) ?? 0,
-      recentErrors1h: rt.recentErrors1h,
-      summary: rt.summary,
-    }));
+    const runtimePills: InboxRuntimePill[] = runtimes.map((rt) => {
+      const runningSessions = runningCountByRuntime.get(rt.id) ?? 0;
+      return {
+        id: rt.id,
+        name: rt.name,
+        health: rt.health === 'healthy' && runningSessions > 0 ? 'busy' : rt.health,
+        runningSessions,
+        recentErrors1h: rt.recentErrors1h,
+        summary: rt.summary,
+      };
+    });
 
     const hasClaudeSessions = sessions.some((s) => s.runtime === 'claude');
     const remoteSnaps = this.deps.remoteHosts?.listSnapshots() ?? [];
