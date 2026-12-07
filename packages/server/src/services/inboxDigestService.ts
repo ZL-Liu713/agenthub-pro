@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,10 +18,10 @@ import type { SessionService } from './sessionService.js';
 import type { TaskService } from './taskService.js';
 import type { WatchdogService } from './watchdogService.js';
 import type { UsageService } from './usageService.js';
-import type { TaskRunnerService } from './taskRunnerService.js';
+import { getPresetWorkspaces, type TaskRunnerService } from './taskRunnerService.js';
 import type { NotificationService } from './notificationService.js';
 import type { RemoteHostService } from './remoteHostService.js';
-import { runExecFile } from '../utils/exec.js';
+import { getLocalHostLabel, runExecFile } from '../utils/exec.js';
 
 export function toShanghaiDateKey(input: Date | string = new Date()): string {
   const d = typeof input === 'string' ? new Date(input) : input;
@@ -73,7 +74,32 @@ interface CachedGitRepo {
   data: DailyDigestRepoCommit | null;
 }
 
-const ALLOWED_OPEN_APPS = new Set(['Orca', 'Feishu', 'Lark', 'Terminal', 'Finder']);
+const ALLOWED_OPEN_APPS = new Set(['Orca', 'Feishu', 'Lark', 'Terminal', 'Finder', 'Explorer']);
+
+function isPathWithinRoot(targetPath: string, rootPath: string): boolean {
+  const normTarget = path.resolve(targetPath);
+  const normRoot = path.resolve(rootPath);
+  if (process.platform === 'win32') {
+    const t = normTarget.toLowerCase();
+    const r = normRoot.toLowerCase();
+    return t === r || t.startsWith(r.endsWith(path.sep) ? r : `${r}${path.sep}`);
+  }
+  return normTarget === normRoot || normTarget.startsWith(`${normRoot}${path.sep}`);
+}
+
+function spawnDetachedWindows(command: string, args: string[]): boolean {
+  try {
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false,
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export class InboxDigestService {
   private readonly gitCache = new Map<string, CachedGitRepo>();
@@ -612,7 +638,7 @@ export class InboxDigestService {
           priority: 'P0',
           runtime: s.runtime,
           hostId: s.hostId ?? 'local',
-          hostLabel: s.hostLabel ?? 'Mac 本机',
+          hostLabel: s.hostLabel ?? getLocalHostLabel(),
           title: s.title,
           summary: s.preview || '会话最近一次模型响应异常中断',
           workspacePath: s.workspacePath,
@@ -637,7 +663,7 @@ export class InboxDigestService {
           priority: 'P1',
           runtime: s.runtime,
           hostId: s.hostId ?? 'local',
-          hostLabel: s.hostLabel ?? 'Mac 本机',
+          hostLabel: s.hostLabel ?? getLocalHostLabel(),
           title: s.title,
           summary: `已 ${Math.round(ageMin)} 分钟无新输出 · ${s.preview || '建议检查是否卡在工具调用或等待确认'}`,
           workspacePath: s.workspacePath,
@@ -695,7 +721,7 @@ export class InboxDigestService {
         priority: 'P1',
         runtime: s.runtime,
         hostId: s.hostId ?? 'local',
-        hostLabel: s.hostLabel ?? 'Mac 本机',
+        hostLabel: s.hostLabel ?? getLocalHostLabel(),
         title: s.title,
         summary: String(s.sourceMeta.lastReply || s.preview || '等待你确认或回复下一步'),
         workspacePath: s.workspacePath,
@@ -760,7 +786,7 @@ export class InboxDigestService {
         priority: 'P2',
         runtime: s.runtime,
         hostId: s.hostId ?? 'local',
-        hostLabel: s.hostLabel ?? 'Mac 本机',
+        hostLabel: s.hostLabel ?? getLocalHostLabel(),
         title: s.title,
         summary: conclusion || '会话已完成并进入空闲状态',
         workspacePath: s.workspacePath,
@@ -819,7 +845,7 @@ export class InboxDigestService {
         priority: 'P2',
         runtime: s.runtime,
         hostId: s.hostId ?? 'local',
-        hostLabel: s.hostLabel ?? 'Mac 本机',
+        hostLabel: s.hostLabel ?? getLocalHostLabel(),
         title: s.title,
         summary: s.preview || '正在执行中...',
         workspacePath: s.workspacePath,
@@ -911,8 +937,8 @@ export class InboxDigestService {
     workspacePath?: string;
     appName?: string;
   }): Promise<{ ok: boolean; message: string }> {
-    if (process.platform !== 'darwin') {
-      return { ok: false, message: '仅 macOS 本机支持直接拉起应用与目录' };
+    if (process.platform !== 'darwin' && process.platform !== 'win32') {
+      return { ok: false, message: '仅 macOS / Windows 本机支持直接拉起应用与目录' };
     }
 
     if (params.kind === 'app') {
@@ -920,6 +946,41 @@ export class InboxDigestService {
       if (!ALLOWED_OPEN_APPS.has(app)) {
         return { ok: false, message: `不允许打开未在白名单内的应用: ${app}` };
       }
+
+      if (process.platform === 'win32') {
+        const localAppData = process.env.LOCALAPPDATA ?? path.join(this.homeDir, 'AppData', 'Local');
+        if (app === 'Orca') {
+          const orcaGui = path.join(localAppData, 'Programs', 'orca', 'Orca.exe');
+          if (fs.existsSync(orcaGui) && spawnDetachedWindows(orcaGui, [])) {
+            return { ok: true, message: '已切换至 Orca' };
+          }
+          return { ok: false, message: '未找到本机 Orca.exe 安装路径' };
+        }
+        if (app === 'Finder' || app === 'Explorer') {
+          const ok = spawnDetachedWindows('explorer.exe', [this.homeDir]);
+          return ok ? { ok: true, message: '已打开文件资源管理器' } : { ok: false, message: '无法打开文件资源管理器' };
+        }
+        if (app === 'Terminal') {
+          if (spawnDetachedWindows('wt.exe', ['-d', this.homeDir])) {
+            return { ok: true, message: '已打开 Windows Terminal' };
+          }
+          const ok = spawnDetachedWindows('cmd.exe', ['/c', 'start', '', 'powershell.exe']);
+          return ok ? { ok: true, message: '已打开 PowerShell' } : { ok: false, message: '无法打开终端' };
+        }
+        if (app === 'Feishu' || app === 'Lark') {
+          const candidates = [
+            path.join(localAppData, 'Feishu', 'Feishu.exe'),
+            path.join(localAppData, 'Lark', 'Lark.exe'),
+          ];
+          const bin = candidates.find((c) => fs.existsSync(c));
+          if (bin && spawnDetachedWindows(bin, [])) {
+            return { ok: true, message: `已切换至 ${path.basename(bin, '.exe')}` };
+          }
+          return { ok: false, message: '未找到本机飞书/Lark 客户端' };
+        }
+        return { ok: false, message: `暂不支持在 Windows 打开 ${app}` };
+      }
+
       const res = await runExecFile('open', ['-a', app], { timeoutMs: 4000 });
       if (!res.ok && app === 'Feishu') {
         const larkRes = await runExecFile('open', ['-a', 'Lark'], { timeoutMs: 4000 });
@@ -937,12 +998,58 @@ export class InboxDigestService {
       return { ok: false, message: '缺少 workspacePath' };
     }
     const resolved = path.resolve(rawPath);
-    const homeResolved = path.resolve(this.homeDir);
-    if (!resolved.startsWith(`${homeResolved}${path.sep}`) && resolved !== homeResolved) {
-      return { ok: false, message: '安全限制：仅允许打开当前用户主目录下的路径' };
+    const allowedRoots = [
+      this.homeDir,
+      process.cwd(),
+      ...getPresetWorkspaces(this.homeDir).map((w) => w.path),
+      ...(process.env.AGENTHUB_ALLOWED_ROOTS ?? '')
+        .split(path.delimiter)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ];
+    if (process.platform === 'win32') {
+      const dataDir = path.join(this.homeDir, '.agenthub-pro');
+      try {
+        if (fs.existsSync(dataDir)) {
+          const realDataDir = fs.realpathSync(dataDir);
+          if (!isPathWithinRoot(realDataDir, this.homeDir)) {
+            allowedRoots.push(realDataDir);
+          }
+        }
+      } catch {
+        // ignore junction/symlink resolution errors
+      }
+    }
+    if (!allowedRoots.some((root) => isPathWithinRoot(resolved, root))) {
+      return { ok: false, message: '安全限制：仅允许打开当前用户主目录或已配置工作区下的路径' };
     }
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
       return { ok: false, message: `目录不存在: ${resolved}` };
+    }
+
+    if (process.platform === 'win32') {
+      if (params.kind === 'terminal') {
+        if (spawnDetachedWindows('wt.exe', ['-d', resolved])) {
+          return { ok: true, message: `已在 Windows Terminal 打开 ${path.basename(resolved)}` };
+        }
+        const escaped = resolved.replace(/'/g, "''");
+        const ok = spawnDetachedWindows('cmd.exe', [
+          '/c',
+          'start',
+          '',
+          'powershell.exe',
+          '-NoExit',
+          '-Command',
+          `Set-Location -LiteralPath '${escaped}'`,
+        ]);
+        return ok
+          ? { ok: true, message: `已在 PowerShell 打开 ${path.basename(resolved)}` }
+          : { ok: false, message: '无法打开终端' };
+      }
+      const ok = spawnDetachedWindows('explorer.exe', [resolved]);
+      return ok
+        ? { ok: true, message: `已在资源管理器打开 ${path.basename(resolved)}` }
+        : { ok: false, message: '无法打开资源管理器' };
     }
 
     const args = params.kind === 'terminal' ? ['-a', 'Terminal', resolved] : [resolved];
@@ -1046,7 +1153,7 @@ export class InboxDigestService {
         id: s.id,
         runtime: s.runtime,
         hostId: s.hostId ?? 'local',
-        hostLabel: s.hostLabel ?? 'Mac 本机',
+        hostLabel: s.hostLabel ?? getLocalHostLabel(),
         title: s.title,
         status: s.status,
         conclusion: String(s.sourceMeta.lastReply || s.preview || '').slice(0, 220),

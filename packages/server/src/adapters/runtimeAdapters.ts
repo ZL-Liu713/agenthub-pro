@@ -8,6 +8,7 @@ import {
   countRecentErrorLines,
   listProcesses,
   readLogTail,
+  resolveOrcaCliPath,
   runExecFile,
   type ProcessInfo,
 } from '../utils/exec.js';
@@ -57,6 +58,33 @@ function latestFileMtimeIso(dir: string): string | null {
   }
 }
 
+function findLatestAgyLogFile(cliDir: string): string {
+  const direct = path.join(cliDir, 'cli.log');
+  if (fs.existsSync(direct)) return direct;
+  const logDir = path.join(cliDir, 'log');
+  if (!fs.existsSync(logDir)) return direct;
+  try {
+    let bestPath = direct;
+    let bestMtime = 0;
+    for (const entry of fs.readdirSync(logDir)) {
+      if (!entry.endsWith('.log')) continue;
+      const full = path.join(logDir, entry);
+      try {
+        const st = fs.statSync(full);
+        if (st.isFile() && st.mtimeMs > bestMtime) {
+          bestMtime = st.mtimeMs;
+          bestPath = full;
+        }
+      } catch {
+        // ignore unreadable entry
+      }
+    }
+    return bestPath;
+  } catch {
+    return direct;
+  }
+}
+
 export function createAgyAdapter(homeDir = os.homedir()): RuntimeAdapter {
   return {
     id: 'agy',
@@ -67,9 +95,11 @@ export function createAgyAdapter(homeDir = os.homedir()): RuntimeAdapter {
       const desktopDir = path.join(homeDir, '.gemini', 'antigravity');
       const procs = processes.filter(
         (p) =>
-          /(?:^|\/|\s)agy(?:\s|$)/.test(p.command) &&
+          /(?:^|[\\/\s"])agy(?:\.exe)?(?:["\s]|$)/i.test(p.command) &&
           !p.command.includes('agy-fast') &&
-          !p.command.includes('AgentHub_Pro')
+          !p.command.includes('agy-statusline') &&
+          !p.command.includes('AgentHub_Pro') &&
+          !/agenthub-pro/i.test(p.command)
       );
       const procMeta = summarizeProcesses(procs);
 
@@ -105,7 +135,7 @@ export function createAgyAdapter(homeDir = os.homedir()): RuntimeAdapter {
         }
       }
 
-      const logTail = readLogTail(path.join(cliDir, 'cli.log'), 120);
+      const logTail = readLogTail(findLatestAgyLogFile(cliDir), 120);
       const recentErrors1h = countRecentErrorLines(logTail, 60);
 
       let desktopConvCount = 0;
@@ -164,9 +194,10 @@ export function createCodexAdapter(homeDir = os.homedir()): RuntimeAdapter {
       const codexDir = path.join(homeDir, '.codex');
       const procs = processes.filter(
         (p) =>
-          (/\bcodex\b/i.test(p.command) || p.command.includes('Codex.app')) &&
+          (/\bcodex(?:\.exe|\.cmd)?\b/i.test(p.command) || p.command.includes('Codex.app')) &&
           !p.command.includes('Sparkle') &&
-          !p.command.includes('AgentHub_Pro')
+          !p.command.includes('AgentHub_Pro') &&
+          !/agenthub-pro/i.test(p.command)
       );
       const procMeta = summarizeProcesses(procs);
 
@@ -270,10 +301,13 @@ export function createOrcaAdapter(homeDir = os.homedir()): RuntimeAdapter {
     name: 'Orca Orchestrator',
     async collect(processes) {
       const now = new Date().toISOString();
-      const orcaBin = '/Applications/Orca.app/Contents/Resources/bin/orca';
-      const cmd = fs.existsSync(orcaBin) ? orcaBin : 'orca';
+      const cmd = resolveOrcaCliPath();
       const procs = processes.filter(
-        (p) => p.command.includes('/Applications/Orca.app') || /\borca\b/.test(p.command)
+        (p) =>
+          (p.command.includes('/Applications/Orca.app') ||
+            /[\\/]orca(?:-terminal-host)?(?:\.exe)?(?:["\s]|$)/i.test(p.command) ||
+            /\borca(?:\.exe)?\b/i.test(p.command)) &&
+          !/agenthub-pro|AgentHub_Pro|orca-terminal-session-title/i.test(p.command)
       );
       const procMeta = summarizeProcesses(procs);
 
@@ -362,9 +396,39 @@ export function createBotmuxAdapter(homeDir = os.homedir()): RuntimeAdapter {
     async collect(processes) {
       const now = new Date().toISOString();
       const botmuxDir = path.join(homeDir, '.botmux');
-      const botmuxBin = path.join(botmuxDir, 'bin', 'botmux');
-      const procs = processes.filter((p) => p.command.includes('.botmux/bin/botmux'));
+      const botmuxCandidates =
+        process.platform === 'win32'
+          ? [
+              path.join(botmuxDir, 'bin', 'botmux.exe'),
+              path.join(botmuxDir, 'bin', 'botmux.cmd'),
+              path.join(botmuxDir, 'bin', 'botmux'),
+            ]
+          : [path.join(botmuxDir, 'bin', 'botmux')];
+      const botmuxBin = botmuxCandidates.find((p) => fs.existsSync(p)) ?? botmuxCandidates[0];
+      const procs = processes.filter((p) => /\.botmux[\\/]bin[\\/]botmux/i.test(p.command));
       const procMeta = summarizeProcesses(procs);
+
+      const botmuxInstalled = fs.existsSync(botmuxBin) || fs.existsSync(botmuxDir);
+      if (!botmuxInstalled && procs.length === 0) {
+        return {
+          id: 'botmux',
+          name: 'Botmux (飞书网关)',
+          health: 'unknown',
+          pid: null,
+          pids: [],
+          uptimeSec: null,
+          cpuPercent: 0,
+          memoryMb: 0,
+          activeSessions: 0,
+          recentErrors1h: 0,
+          defaultModel: 'botmux-gateway',
+          version: null,
+          lastHeartbeatAt: null,
+          summary: '未安装（可选飞书网关）',
+          details: { installed: false, wsConnected: false, onlineWrappers: 0, activeSessions: 0 },
+          checkedAt: now,
+        };
+      }
 
       let health: RuntimeHealth = procs.length > 0 ? 'healthy' : 'down';
       let version: string | null = null;
@@ -469,27 +533,53 @@ export function createCcConnectAdapter(homeDir = os.homedir()): RuntimeAdapter {
     name: 'cc-connect Daemon',
     async collect(processes) {
       const now = new Date().toISOString();
-      const procs = processes.filter((p) => p.command.includes('cc-connect'));
+      const procs = processes.filter(
+        (p) => /cc-connect/i.test(p.command) && !/agenthub-pro|AgentHub_Pro/i.test(p.command)
+      );
       const procMeta = summarizeProcesses(procs);
 
-      const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
-      const launchRes = await runExecFile(
-        'launchctl',
-        ['print', `gui/${uid}/com.cc-connect.service`],
-        { timeoutMs: 4000 }
-      );
+      const ccConnectDir = path.join(homeDir, '.cc-connect');
+      if (process.platform !== 'darwin' && procs.length === 0 && !fs.existsSync(ccConnectDir)) {
+        return {
+          id: 'cc-connect',
+          name: 'cc-connect Daemon',
+          health: 'unknown',
+          pid: null,
+          pids: [],
+          uptimeSec: null,
+          cpuPercent: 0,
+          memoryMb: 0,
+          activeSessions: 0,
+          recentErrors1h: 0,
+          defaultModel: null,
+          version: 'N/A (可选)',
+          lastHeartbeatAt: null,
+          summary: '未安装（可选守护进程）',
+          details: { installed: false, launchState: 'not_applicable' },
+          checkedAt: now,
+        };
+      }
 
-      let launchState = 'unknown';
+      let launchState = process.platform === 'darwin' ? 'unknown' : 'not_applicable';
       let pid = procMeta.pid;
       let lastExitCode: number | null = null;
 
-      if (launchRes.ok) {
-        const stateMatch = launchRes.stdout.match(/^\s*state\s*=\s*(\w+)/m);
-        if (stateMatch) launchState = stateMatch[1];
-        const pidMatch = launchRes.stdout.match(/^\s*pid\s*=\s*(\d+)/m);
-        if (pidMatch) pid = Number.parseInt(pidMatch[1], 10);
-        const exitMatch = launchRes.stdout.match(/last exit code\s*=\s*(-?\d+)/);
-        if (exitMatch) lastExitCode = Number.parseInt(exitMatch[1], 10);
+      if (process.platform === 'darwin') {
+        const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
+        const launchRes = await runExecFile(
+          'launchctl',
+          ['print', `gui/${uid}/com.cc-connect.service`],
+          { timeoutMs: 4000 }
+        );
+
+        if (launchRes.ok) {
+          const stateMatch = launchRes.stdout.match(/^\s*state\s*=\s*(\w+)/m);
+          if (stateMatch) launchState = stateMatch[1];
+          const pidMatch = launchRes.stdout.match(/^\s*pid\s*=\s*(\d+)/m);
+          if (pidMatch) pid = Number.parseInt(pidMatch[1], 10);
+          const exitMatch = launchRes.stdout.match(/last exit code\s*=\s*(-?\d+)/);
+          if (exitMatch) lastExitCode = Number.parseInt(exitMatch[1], 10);
+        }
       }
 
       const logPath = path.join(homeDir, '.cc-connect', 'logs', 'cc-connect.log');

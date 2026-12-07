@@ -891,7 +891,7 @@ export function InboxPage({
                     }
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-200 hover:bg-slate-800"
                   >
-                    <FolderOpen className="h-3.5 w-3.5" /> Finder 打开
+                    <FolderOpen className="h-3.5 w-3.5" /> 打开目录
                   </button>
                 </>
               )}

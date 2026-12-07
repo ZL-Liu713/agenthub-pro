@@ -283,6 +283,9 @@ export class WatchdogService {
     const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
 
     if (actionKind === 'restart_cc_connect') {
+      if (process.platform !== 'darwin') {
+        return { ok: false, output: 'cc-connect LaunchAgent 重启仅支持 macOS' };
+      }
       const res = await runExecFile(
         'launchctl',
         ['kickstart', '-k', `gui/${uid}/com.cc-connect.service`],
@@ -295,8 +298,16 @@ export class WatchdogService {
     }
 
     if (actionKind === 'restart_botmux') {
-      const botmuxBin = path.join(homeDir, '.botmux', 'bin', 'botmux');
-      if (!fs.existsSync(botmuxBin)) {
+      const candidates =
+        process.platform === 'win32'
+          ? [
+              path.join(homeDir, '.botmux', 'bin', 'botmux.exe'),
+              path.join(homeDir, '.botmux', 'bin', 'botmux.cmd'),
+              path.join(homeDir, '.botmux', 'bin', 'botmux'),
+            ]
+          : [path.join(homeDir, '.botmux', 'bin', 'botmux')];
+      const botmuxBin = candidates.find((p) => fs.existsSync(p));
+      if (!botmuxBin) {
         return { ok: false, output: 'botmux 可执行文件不存在' };
       }
       const res = await runExecFile(botmuxBin, ['restart'], { timeoutMs: 12000 });

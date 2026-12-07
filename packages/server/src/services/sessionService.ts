@@ -4,9 +4,9 @@ import path from 'node:path';
 import type { AgentSession, RuntimeKind, SessionStatus } from '@agenthub/shared';
 import type { AppDatabase } from '../db/database.js';
 import { openReadOnlySqlite } from '../db/database.js';
-import { readLogTail, runExecFile } from '../utils/exec.js';
+import { getLocalHostLabel, listProcesses, readLogTail, runExecFile } from '../utils/exec.js';
 
-function normalizeWorkspaceUri(raw: string | null | undefined): string | null {
+export function normalizeWorkspaceUri(raw: string | null | undefined): string | null {
   if (!raw) return null;
   let cleaned = raw.trim();
   if (!cleaned) return null;
@@ -21,7 +21,18 @@ function normalizeWorkspaceUri(raw: string | null | undefined): string | null {
     cleaned = cleaned.split(',')[0].trim();
   }
   if (cleaned.startsWith('file://')) {
-    cleaned = decodeURIComponent(cleaned.replace(/^file:\/\//, ''));
+    try {
+      cleaned = decodeURIComponent(cleaned.replace(/^file:\/\//, ''));
+    } catch {
+      cleaned = cleaned.replace(/^file:\/\//, '');
+    }
+    // Windows file:///C:/Users/... -> C:\Users\...
+    if (/^\/[A-Za-z]:[\\/]/.test(cleaned)) {
+      cleaned = cleaned.slice(1);
+    }
+    if (process.platform === 'win32' && /^[A-Za-z]:\//.test(cleaned)) {
+      cleaned = cleaned.replace(/\//g, '\\');
+    }
   }
   return cleaned || null;
 }
@@ -440,9 +451,9 @@ export function detectActiveAgyBackgroundTask(params: {
 
     // 2. Fallback to live process inspection when available (handles quiet >15m commands)
     if (activeIds.size === 0 && liveProcCommands && liveProcCommands.length > 0) {
-      const brainMarker = `brain/${extId}/`;
+      const brainMarker = `brain/${extId}/`.toLowerCase();
       const hasLiveChild = liveProcCommands.some(
-        (cmd) => cmd.includes(brainMarker) && !/mcp-server/.test(cmd)
+        (cmd) => cmd.replace(/\\/g, '/').toLowerCase().includes(brainMarker) && !/mcp-server/.test(cmd)
       );
       if (hasLiveChild) {
         for (const t of openTasks) {
@@ -1050,6 +1061,27 @@ export class SessionService {
         // ignore
       }
     }
+    if (process.platform === 'win32') {
+      const [botmuxSessions, procs] = await Promise.all([
+        this.collectBotmuxSessions(),
+        listProcesses(),
+      ]);
+      this.cachedLiveProcCommands = procs
+        .map((p) => p.command)
+        .filter((cmd) => cmd.replace(/\\/g, '/').toLowerCase().includes('/antigravity-cli/brain/'));
+      this.cachedLiveTaskChildCids = new Set<string>();
+      this.cachedCodexLockedTids = new Set<string>();
+      this.cachedCodexTaskChildTids = new Set<string>();
+      const collected: AgentSession[] = [
+        ...this.collectAgySessions(stalledMin),
+        ...this.collectCodexSessions(stalledMin),
+        ...botmuxSessions,
+        ...this.collectOrcaWorkspaces(),
+      ];
+      this.persistCollected(collected);
+      return this.list();
+    }
+
     const [botmuxSessions, psRes, lsofRes] = await Promise.all([
       this.collectBotmuxSessions(),
       runExecFile('ps', ['-eo', 'pid,ppid,tty,stat,command'], { timeoutMs: 2500 }),
@@ -1245,7 +1277,7 @@ export class SessionService {
           lastUserInputAt,
           linkedTaskId: null,
           hostId: 'local',
-          hostLabel: 'Mac 本机',
+          hostLabel: getLocalHostLabel(),
           sourceMeta: {
             source: r.source ?? 'cli',
             rawStatus,
@@ -1635,7 +1667,7 @@ export class SessionService {
       const hostLabel =
         typeof sourceMeta.hostLabel === 'string' && sourceMeta.hostLabel
           ? sourceMeta.hostLabel
-          : 'Mac 本机';
+          : getLocalHostLabel();
       return {
         id: String(row.id),
         runtime: row.runtime as RuntimeKind,
@@ -1684,7 +1716,7 @@ export class SessionService {
       hostLabel:
         typeof sourceMeta.hostLabel === 'string' && sourceMeta.hostLabel
           ? sourceMeta.hostLabel
-          : 'Mac 本机',
+          : getLocalHostLabel(),
       sourceMeta,
     };
 

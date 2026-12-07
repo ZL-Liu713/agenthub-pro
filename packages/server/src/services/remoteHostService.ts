@@ -20,7 +20,7 @@ import type {
 import type { AppDatabase } from '../db/database.js';
 import type { SessionService } from './sessionService.js';
 import type { NotificationService } from './notificationService.js';
-import { runExecFile } from '../utils/exec.js';
+import { getLocalHostLabel, resolveOrcaCliPath, runExecFile } from '../utils/exec.js';
 
 const SAFE_HOST_RE = /^[a-zA-Z0-9._@:-]{1,128}$/;
 const SAFE_ENV_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
@@ -53,9 +53,7 @@ export function slugifyHostId(raw: string): string {
 }
 
 function resolveOrcaBin(): string {
-  const appBin = '/Applications/Orca.app/Contents/Resources/bin/orca';
-  if (fs.existsSync(appBin)) return appBin;
-  return 'orca';
+  return resolveOrcaCliPath();
 }
 
 function runCommandWithStdin(
@@ -73,6 +71,7 @@ function runCommandWithStdin(
     const child = spawn(cmd, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
+      windowsHide: true,
     });
 
     const timer = setTimeout(() => {
@@ -1655,7 +1654,7 @@ export class RemoteHostService {
     const pills: InboxHostPill[] = [
       {
         id: 'local',
-        label: 'Mac 本机',
+        label: getLocalHostLabel(),
         isLocal: true,
         status: 'online',
         channelUsed: 'local',
@@ -1710,8 +1709,7 @@ export class RemoteHostService {
   }
 
   private buildSshArgs(sshHost: string, remoteCmd: string[]): string[] {
-    this.ensureMuxDir();
-    return [
+    const baseArgs = [
       '-T',
       '-C',
       '-o',
@@ -1722,20 +1720,24 @@ export class RemoteHostService {
       'ServerAliveInterval=15',
       '-o',
       'ServerAliveCountMax=3',
-      '-o',
-      'ControlMaster=auto',
-      '-o',
-      'ControlPersist=300',
-      '-o',
-      `ControlPath=${path.join(this.muxDir, '%C')}`,
-      '--',
-      sshHost,
-      ...remoteCmd,
     ];
+    // Windows OpenSSH does not support Unix-socket ControlMaster multiplexing
+    if (process.platform !== 'win32') {
+      this.ensureMuxDir();
+      baseArgs.push(
+        '-o',
+        'ControlMaster=auto',
+        '-o',
+        'ControlPersist=300',
+        '-o',
+        `ControlPath=${path.join(this.muxDir, '%C')}`
+      );
+    }
+    return [...baseArgs, '--', sshHost, ...remoteCmd];
   }
 
   private async resetSshMux(sshHost: string): Promise<void> {
-    if (!isValidRemoteTarget(sshHost, 'ssh')) return;
+    if (process.platform === 'win32' || !isValidRemoteTarget(sshHost, 'ssh')) return;
     try {
       this.ensureMuxDir();
       await runExecFile(

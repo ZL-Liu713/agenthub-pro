@@ -3,7 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { createDatabase } from '../src/db/database.js';
-import { RuntimeRegistryService } from '../src/adapters/runtimeAdapters.js';
+import {
+  createAgyAdapter,
+  createBotmuxAdapter,
+  createCcConnectAdapter,
+  createOrcaAdapter,
+  RuntimeRegistryService,
+} from '../src/adapters/runtimeAdapters.js';
 import { SessionService } from '../src/services/sessionService.js';
 import { SkillCatalogService } from '../src/services/skillService.js';
 import { TaskService } from '../src/services/taskService.js';
@@ -21,6 +27,7 @@ import {
   classifyCodexSessionStatus,
   parseCodexRolloutTail,
   findCodexLockStates,
+  normalizeWorkspaceUri,
 } from '../src/services/sessionService.js';
 import {
   RemoteHostService,
@@ -29,7 +36,7 @@ import {
   computeRemoteProbeBackoffSec,
 } from '../src/services/remoteHostService.js';
 import { HistoryService, buildRemoteHistoryScript, computeStreaks, toShanghaiDate } from '../src/services/historyService.js';
-import { countRecentErrorLines } from '../src/utils/exec.js';
+import { countRecentErrorLines, parseWindowsProcessesJson } from '../src/utils/exec.js';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 
@@ -745,7 +752,7 @@ describe('Plan A: log error filtering, question detection, silent watchdog basel
 
     // 4. Insert session row so digest & inbox have real data and verify ack + once/day scheduled push
     const todayKey = toShanghaiDate(Date.now());
-    const nowIso = new Date(Date.now() - 30 * 60_000).toISOString();
+    const nowIso = new Date().toISOString();
     appDb.db
       .prepare(
         `INSERT INTO sessions (id, runtime, external_id, title, preview, workspace_path, status, model, git_branch, step_count, tokens_used, last_activity_at, last_user_input_at, linked_task_id, source_meta_json, updated_at)
@@ -1625,5 +1632,108 @@ describe('HistoryService multi-day turn splitting, dedup & streak analytics', ()
     const pyScript = buildRemoteHistoryScript(1234567);
     expect(pyScript.startsWith('SINCE_TS = 1234567\n')).toBe(true);
     appDb.close();
+  });
+});
+
+describe('Windows 11 cross-platform compatibility', () => {
+  it('parses Windows Win32_Process JSON output (array and single object)', () => {
+    const nowMs = Date.UTC(2026, 11, 7, 12, 0, 0);
+    const createdMs = nowMs - 125_000;
+    const raw = JSON.stringify([
+      {
+        ProcessId: 4321,
+        ParentProcessId: 1000,
+        WorkingSetSize: 104_857_600,
+        CreationDate: `/Date(${createdMs})/`,
+        Name: 'agy.exe',
+        ExecutablePath: 'C:\\Users\\demo\\AppData\\Local\\agy\\bin\\agy.exe',
+        CommandLine: '"C:\\Users\\demo\\AppData\\Local\\agy\\bin\\agy.exe" --resume abc',
+      },
+      {
+        ProcessId: 9999,
+        ParentProcessId: 1,
+        WorkingSetSize: 52_428_800,
+        CreationDate: new Date(nowMs - 60_000).toISOString(),
+        Name: 'Orca.exe',
+        ExecutablePath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\Orca.exe',
+        CommandLine: null,
+      },
+    ]);
+    const procs = parseWindowsProcessesJson(raw, nowMs);
+    expect(procs).toHaveLength(2);
+    expect(procs[0]).toMatchObject({
+      pid: 4321,
+      ppid: 1000,
+      memoryMb: 100,
+      etimeSec: 125,
+    });
+    expect(procs[0].command).toContain('agy.exe');
+    expect(procs[1]).toMatchObject({
+      pid: 9999,
+      memoryMb: 50,
+      etimeSec: 60,
+      command: 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\Orca.exe',
+    });
+
+    // Single object case from PowerShell ConvertTo-Json
+    const single = parseWindowsProcessesJson(
+      JSON.stringify({ ProcessId: 77, ParentProcessId: 1, WorkingSetSize: 1048576, Name: 'node.exe' }),
+      nowMs
+    );
+    expect(single).toHaveLength(1);
+    expect(single[0].command).toBe('node.exe');
+  });
+
+  it('normalizes Windows file:///C:/ workspace URIs cleanly', () => {
+    const normalized = normalizeWorkspaceUri('file:///C:/Users/alice/my%20project');
+    expect(normalized).toBe(
+      process.platform === 'win32' ? 'C:\\Users\\alice\\my project' : 'C:/Users/alice/my project'
+    );
+    expect(normalizeWorkspaceUri('file:///Users/alice/repo')).toBe('/Users/alice/repo');
+  });
+
+  it('matches Windows agy.exe processes and degrades uninstalled botmux/cc-connect to unknown', async () => {
+    const tmpHome = makeTempHome();
+    const agyAdapter = createAgyAdapter(tmpHome);
+    const agySnap = await agyAdapter.collect([
+      {
+        pid: 1234,
+        ppid: 10,
+        cpuPercent: 0,
+        memoryMb: 120,
+        etimeSec: 300,
+        command: '"C:\\Users\\demo\\AppData\\Local\\agy\\bin\\agy.exe"',
+      },
+      {
+        pid: 5678,
+        ppid: 10,
+        cpuPercent: 0,
+        memoryMb: 40,
+        etimeSec: 300,
+        command: 'node D:\\tools\\plugins\\agy-fast\\dist\\mcp-server.mjs',
+      },
+    ]);
+    expect(agySnap.health).toBe('healthy');
+    expect(agySnap.pids).toEqual([1234]);
+
+    const botmuxSnap = await createBotmuxAdapter(tmpHome).collect([]);
+    expect(botmuxSnap.health).toBe('unknown');
+
+    if (process.platform !== 'darwin') {
+      const ccSnap = await createCcConnectAdapter(tmpHome).collect([]);
+      expect(ccSnap.health).toBe('unknown');
+    }
+
+    const orcaSnap = await createOrcaAdapter(tmpHome).collect([
+      {
+        pid: 2222,
+        ppid: 1,
+        cpuPercent: 0,
+        memoryMb: 180,
+        etimeSec: 600,
+        command: 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\Orca.exe',
+      },
+    ]);
+    expect(orcaSnap.pids).toEqual([2222]);
   });
 });

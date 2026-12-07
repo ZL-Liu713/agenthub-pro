@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -24,6 +26,7 @@ export async function runExecFile(
       maxBuffer: 4 * 1024 * 1024,
       cwd: options.cwd,
       env: options.env ?? process.env,
+      windowsHide: true,
     });
     return { ok: true, code: 0, stdout: stdout ?? '', stderr: stderr ?? '' };
   } catch (err: unknown) {
@@ -74,7 +77,135 @@ export function parseEtimeToSeconds(etime: string): number {
   return days * 86400 + (parts[0] || 0);
 }
 
+export function getLocalHostLabel(platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') return 'Windows 本机';
+  if (platform === 'darwin') return 'Mac 本机';
+  return 'Linux 本机';
+}
+
+export function resolveOrcaCliPath(env: NodeJS.ProcessEnv = process.env): string {
+  if (process.platform === 'win32') {
+    const candidates = [
+      env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'Programs', 'orca', 'resources', 'bin', 'orca.exe') : '',
+      env.ProgramFiles ? path.join(env.ProgramFiles, 'Orca', 'resources', 'bin', 'orca.exe') : '',
+      path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'orca', 'resources', 'bin', 'orca.exe'),
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return 'orca.exe';
+  }
+  const appBin = '/Applications/Orca.app/Contents/Resources/bin/orca';
+  if (fs.existsSync(appBin)) return appBin;
+  return 'orca';
+}
+
+export function resolveAgyCliPath(
+  homeDir = os.homedir(),
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  if (process.platform === 'win32') {
+    const candidates = [
+      env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe') : '',
+      path.join(homeDir, 'AppData', 'Local', 'agy', 'bin', 'agy.exe'),
+      path.join(homeDir, '.local', 'bin', 'agy.exe'),
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return 'agy.exe';
+  }
+  const agyBin = path.join(homeDir, '.local', 'bin', 'agy');
+  return fs.existsSync(agyBin) ? agyBin : 'agy';
+}
+
+export function resolveCodexCliPath(
+  homeDir = os.homedir(),
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const nodeBinDir = path.dirname(process.execPath);
+  if (process.platform === 'win32') {
+    const candidates = [
+      env.APPDATA ? path.join(env.APPDATA, 'npm', 'codex.cmd') : '',
+      path.join(homeDir, 'AppData', 'Roaming', 'npm', 'codex.cmd'),
+      path.join(nodeBinDir, 'codex.cmd'),
+      path.join(nodeBinDir, 'codex.exe'),
+    ].filter(Boolean);
+    for (const c of candidates) {
+      if (fs.existsSync(c)) return c;
+    }
+    return 'codex.cmd';
+  }
+  const codexBin = path.join(nodeBinDir, 'codex');
+  return fs.existsSync(codexBin) ? codexBin : 'codex';
+}
+
+function parseWinDateMs(raw: unknown): number | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const trimmed = raw.trim();
+  const msMatch = trimmed.match(/^\/Date\((\d+)(?:[+-]\d+)?\)\/$/);
+  if (msMatch) {
+    const ms = Number.parseInt(msMatch[1], 10);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+export function parseWindowsProcessesJson(stdout: string, nowMs = Date.now()): ProcessInfo[] {
+  const trimmed = stdout.trim();
+  if (!trimmed) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return [];
+  }
+  const rows = Array.isArray(parsed) ? parsed : [parsed];
+  const items: ProcessInfo[] = [];
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const r = row as {
+      ProcessId?: number;
+      ParentProcessId?: number;
+      WorkingSetSize?: number;
+      CreationDate?: string;
+      Name?: string;
+      ExecutablePath?: string;
+      CommandLine?: string;
+    };
+    const pid = Number(r.ProcessId);
+    if (!Number.isFinite(pid) || pid <= 0) continue;
+    const ppid = Number(r.ParentProcessId) || 0;
+    const wsBytes = Number(r.WorkingSetSize) || 0;
+    const memoryMb = Math.round((wsBytes / (1024 * 1024)) * 10) / 10;
+    const createdMs = parseWinDateMs(r.CreationDate);
+    const etimeSec = createdMs !== null ? Math.max(0, Math.round((nowMs - createdMs) / 1000)) : 0;
+    const command = String(r.CommandLine || r.ExecutablePath || r.Name || '').trim();
+    items.push({
+      pid,
+      ppid,
+      cpuPercent: 0,
+      memoryMb,
+      etimeSec,
+      command,
+    });
+  }
+  return items;
+}
+
 export async function listProcesses(): Promise<ProcessInfo[]> {
+  if (process.platform === 'win32') {
+    const psScript =
+      'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,WorkingSetSize,CreationDate,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress';
+    const res = await runExecFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      { timeoutMs: 8000 }
+    );
+    if (!res.ok) return [];
+    return parseWindowsProcessesJson(res.stdout);
+  }
   const res = await runExecFile('ps', ['-axo', 'pid=,ppid=,pcpu=,rss=,etime=,command='], {
     timeoutMs: 4000,
   });
