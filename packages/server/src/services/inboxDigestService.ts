@@ -713,7 +713,21 @@ export class InboxDigestService {
       if (ageMin > 720) continue;
       const isRemote = Boolean(s.hostId && s.hostId !== 'local');
       const repo = isRemote ? null : this.findRepoForWorkspace(s.workspacePath, repos);
-      const key = `session_wait:${s.id}:${s.lastActivityAt}`;
+      const pendingQId =
+        typeof s.sourceMeta.pendingQuestionId === 'string' && s.sourceMeta.pendingQuestionId
+          ? s.sourceMeta.pendingQuestionId
+          : null;
+      const pendingQText =
+        typeof s.sourceMeta.pendingQuestion === 'string' && s.sourceMeta.pendingQuestion
+          ? s.sourceMeta.pendingQuestion
+          : null;
+      const pendingQCount =
+        typeof s.sourceMeta.pendingQuestionCount === 'number' &&
+        s.sourceMeta.pendingQuestionCount > 0
+          ? s.sourceMeta.pendingQuestionCount
+          : undefined;
+      const concurrentRunning = s.sourceMeta.concurrentRunning === true ? true : undefined;
+      const key = `session_wait:${s.id}:${pendingQId ?? s.lastActivityAt}`;
       allItems.push({
         id: key,
         bucket: 'p1_waiting',
@@ -723,7 +737,7 @@ export class InboxDigestService {
         hostId: s.hostId ?? 'local',
         hostLabel: s.hostLabel ?? getLocalHostLabel(),
         title: s.title,
-        summary: String(s.sourceMeta.lastReply || s.preview || '等待你确认或回复下一步'),
+        summary: pendingQText || String(s.sourceMeta.lastReply || s.preview || '等待你确认或回复下一步'),
         workspacePath: s.workspacePath,
         repoName: this.safeWorkspaceLabel(s.workspacePath, repo),
         gitBranch: s.gitBranch ?? repo?.branch ?? null,
@@ -735,6 +749,8 @@ export class InboxDigestService {
         sessionId: s.id,
         resumeCommand: this.buildResumeCommand(s),
         openApp: this.buildOpenApp(s),
+        pendingQuestionCount: pendingQCount,
+        concurrentRunning,
         acked: ackSet.has(key),
       });
     }

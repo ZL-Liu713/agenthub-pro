@@ -780,10 +780,35 @@ for fp, mt in claude_files[:35]:
         },
     })
 
+def _fmt_codex_q_reply(raw):
+    m = re.search(r"<send_user_message_question_reply>([\s\S]*?)</send_user_message_question_reply>", raw, flags=re.I)
+    if not m:
+        return None
+    try:
+        arr = json.loads(m.group(1).strip())
+        if isinstance(arr, list):
+            ans_list = []
+            for it in arr:
+                if isinstance(it, dict):
+                    a = it.get("answer")
+                    if isinstance(a, str) and a.strip():
+                        ans_list.append(a.strip())
+                    elif isinstance(a, list):
+                        ans_list.append(", ".join(str(x) for x in a if x))
+            if ans_list:
+                return "已回答：" + " / ".join(ans_list)
+    except Exception:
+        pass
+    return "已回答提问"
+
 def clean_codex_text(raw, max_len=260):
     if not raw:
         return ""
     s = html.unescape(str(raw))
+    if "<send_user_message_question_reply>" in s.lower():
+        fr = _fmt_codex_q_reply(s)
+        if fr:
+            return clean_text(fr, max_len)
     um = re.search(r"<user_message>([\s\S]*?)</user_message>", s, flags=re.I)
     if um and um.group(1).strip():
         s = um.group(1)
@@ -791,6 +816,121 @@ def clean_codex_text(raw, max_len=260):
     return clean_text(s, max_len)
 
 INJECTED_CODEX_USER_RE = re.compile(r"^\s*(?:<environment_context>|<permissions\b|<user_instructions>|<collaboration_mode>|#\s*AGENTS\.md\b|<turn_aborted>)", re.I)
+CODEX_SYNC_Q_TOOLS = {"request_user_input", "ask_user", "ask_question", "request_permissions"}
+
+def _norm_q_title(raw):
+    return re.sub(r"\s+", " ", str(raw or "")).strip().lower()[:120]
+
+def _extract_codex_q_items(raw_questions, call_id, is_async, fallback_title=None):
+    cid = str(call_id or "q")
+    out = []
+    if isinstance(raw_questions, list):
+        for idx, entry in enumerate(raw_questions):
+            if not isinstance(entry, dict):
+                continue
+            rt = ""
+            for k in ("title", "question", "prompt", "header"):
+                v = entry.get(k)
+                if isinstance(v, str) and v.strip():
+                    rt = v
+                    break
+            tt = clean_text(rt, 180)
+            if not tt:
+                continue
+            opts = []
+            for opt in (entry.get("options") or []):
+                if len(opts) >= 4:
+                    break
+                if isinstance(opt, str) and opt.strip():
+                    opts.append(clean_text(opt, 50))
+                elif isinstance(opt, dict):
+                    lbl = opt.get("label") or opt.get("text") or opt.get("title") or ""
+                    if isinstance(lbl, str) and lbl.strip():
+                        opts.append(clean_text(lbl, 50))
+            out.append({"key": f"{cid}:{idx}", "callId": cid, "title": tt, "normTitle": _norm_q_title(rt), "options": opts, "asyncDelivery": bool(is_async)})
+    if not out and isinstance(fallback_title, str) and fallback_title.strip():
+        tt = clean_text(fallback_title, 180)
+        if tt:
+            out.append({"key": f"{cid}:0", "callId": cid, "title": tt, "normTitle": _norm_q_title(fallback_title), "options": [], "asyncDelivery": bool(is_async)})
+    return out
+
+def _extract_codex_q_replies(raw_txt):
+    ak, at = set(), set()
+    if not raw_txt or "send_user_message_question_reply" not in raw_txt:
+        return ak, at
+    for m in re.finditer(r"<send_user_message_question_reply>([\s\S]*?)</send_user_message_question_reply>", raw_txt, flags=re.I):
+        try:
+            arr = json.loads(m.group(1).strip())
+            if not isinstance(arr, list):
+                continue
+            for it in arr:
+                if not isinstance(it, dict):
+                    continue
+                qid = it.get("questionItemId")
+                if isinstance(qid, str) and qid.strip():
+                    try:
+                        tup = json.loads(qid)
+                        if isinstance(tup, list) and len(tup) >= 2 and isinstance(tup[1], str):
+                            qidx = int(tup[2]) if len(tup) >= 3 and isinstance(tup[2], (int, float)) else 0
+                            ak.add(f"{tup[1]}:{qidx}")
+                        else:
+                            ak.add(qid.strip())
+                    except Exception:
+                        ak.add(qid.strip())
+                qt = it.get("question")
+                if isinstance(qt, str) and qt.strip():
+                    at.add(_norm_q_title(qt))
+        except Exception:
+            pass
+    return ak, at
+
+def _apply_codex_q_replies(pmap, ak, at):
+    for k in ak:
+        pmap.pop(k, None)
+    if at:
+        for k in [kk for kk, vv in pmap.items() if vv["normTitle"] in at]:
+            pmap.pop(k, None)
+
+def _summarize_codex_pq(items):
+    if not items:
+        return None
+    sync_it = [x for x in items if not x["asyncDelivery"]]
+    chosen = sync_it[-1] if sync_it else items[-1]
+    return {"id": chosen["key"], "callId": chosen["callId"], "count": len(items), "title": chosen["title"], "options": chosen["options"], "asyncDelivery": chosen["asyncDelivery"]}
+
+def _find_codex_turn_pq(h_conn, tid, turn_id):
+    pmap = {}
+    all_ak, all_at = set(), set()
+    rows = h_conn.execute(
+        "SELECT item_id, item_type, item_json FROM thread_items WHERE thread_id = ? AND turn_id = ? AND item_type IN ('agentMessage', 'userMessage') ORDER BY rollout_ordinal ASC",
+        (tid, turn_id),
+    ).fetchall()
+    for row in rows:
+        raw_j = row["item_json"]
+        if not raw_j:
+            continue
+        try:
+            o = json.loads(raw_j)
+        except Exception:
+            continue
+        itype = row["item_type"] or o.get("type") or ""
+        if itype == "agentMessage" and isinstance(o.get("questions"), list) and o.get("questions"):
+            cid = str(o.get("id") or row["item_id"] or "")
+            is_async = o.get("delivery") != "sync"
+            for q in _extract_codex_q_items(o.get("questions"), cid, is_async, o.get("text")):
+                pmap[q["key"]] = q
+        elif itype == "userMessage":
+            parts = [o["text"]] if isinstance(o.get("text"), str) else []
+            for c in (o.get("content") or []):
+                if isinstance(c, dict) and isinstance(c.get("text"), str):
+                    parts.append(c["text"])
+            joined = "\n".join(parts)
+            if "send_user_message_question_reply" in joined:
+                ak, at = _extract_codex_q_replies(joined)
+                all_ak |= ak
+                all_at |= at
+                _apply_codex_q_replies(pmap, ak, at)
+    return list(pmap.values()), all_ak, all_at
 
 def _sqlite_num_key(p):
     m = re.search(r"_(\d+)\.sqlite$", os.path.basename(p))
@@ -801,6 +941,17 @@ def parse_codex_rollout_tail(fp):
     last_reply_raw = last_reply = last_user = last_tool = None
     last_tool_ts = None
     turn_open = None
+    sync_pending = {}
+    async_pending = {}
+    all_ak, all_at = set(), set()
+
+    def _on_reply(txt):
+        if txt and "send_user_message_question_reply" in txt:
+            ak, at = _extract_codex_q_replies(txt)
+            all_ak.update(ak)
+            all_at.update(at)
+            _apply_codex_q_replies(async_pending, ak, at)
+
     for ln in lines:
         if not ln.startswith("{"):
             continue
@@ -814,8 +965,12 @@ def parse_codex_rollout_tail(fp):
         if ot == "event_msg":
             if pt in ("task_started", "turn_started"):
                 turn_open = True
+                sync_pending.clear()
+                async_pending.clear()
             elif pt in ("task_complete", "turn_complete", "turn_aborted"):
                 turn_open = False
+                sync_pending.clear()
+                async_pending.clear()
                 lam = p.get("last_agent_message")
                 if isinstance(lam, str) and lam.strip():
                     last_reply_raw = lam.strip()
@@ -828,9 +983,20 @@ def parse_codex_rollout_tail(fp):
             elif pt == "user_message":
                 msg = p.get("message")
                 if isinstance(msg, str) and msg.strip() and not INJECTED_CODEX_USER_RE.search(msg):
+                    _on_reply(msg)
                     cleaned = clean_codex_text(msg, 220)
                     if cleaned:
                         last_user = cleaned
+            elif pt == "item_completed" and isinstance(p.get("item"), dict):
+                it = p["item"]
+                it_txt = "\n".join(c["text"] for c in (it.get("content") or []) if isinstance(c, dict) and isinstance(c.get("text"), str) and c["text"].strip()).strip()
+                if it.get("type") == "AgentMessage" and isinstance(it.get("questions"), list) and it.get("questions"):
+                    cid = str(it.get("id") or "")
+                    for q in _extract_codex_q_items(it.get("questions"), cid, it.get("delivery") != "sync", it_txt):
+                        if q["key"] not in all_ak and q["normTitle"] not in all_at:
+                            async_pending[q["key"]] = q
+                elif it.get("type") == "UserMessage" and it_txt:
+                    _on_reply(it_txt)
         elif ot == "response_item":
             if pt == "message":
                 role = p.get("role")
@@ -845,6 +1011,7 @@ def parse_codex_rollout_tail(fp):
                     last_reply_raw = txt
                     last_reply = clean_codex_text(txt, 240)
                 elif role == "user" and not INJECTED_CODEX_USER_RE.search(txt):
+                    _on_reply(txt)
                     cleaned = clean_codex_text(txt, 220)
                     if cleaned:
                         last_user = cleaned
@@ -853,7 +1020,34 @@ def parse_codex_rollout_tail(fp):
                 if tn:
                     last_tool = tn
                     last_tool_ts = parse_iso_ts(o.get("timestamp"))
-    return last_reply_raw, last_reply, last_user, last_tool, last_tool_ts, turn_open
+                    cid = str(p.get("call_id") or "")
+                    if tn == "request_user_input_async" or tn in CODEX_SYNC_Q_TOOLS:
+                        raw_arg = p.get("arguments") if p.get("arguments") is not None else p.get("input")
+                        p_arg = None
+                        if isinstance(raw_arg, str) and raw_arg.strip().startswith("{"):
+                            try:
+                                p_arg = json.loads(raw_arg)
+                            except Exception:
+                                p_arg = None
+                        elif isinstance(raw_arg, dict):
+                            p_arg = raw_arg
+                        fb = (p_arg.get("reason") or p_arg.get("message") or p_arg.get("question")) if isinstance(p_arg, dict) else None
+                        if not isinstance(fb, str) or not fb.strip():
+                            fb = f"等待用户确认 ({tn})"
+                        is_async = (tn == "request_user_input_async")
+                        q_items = _extract_codex_q_items(p_arg.get("questions") if isinstance(p_arg, dict) else None, cid or tn, is_async, fb)
+                        if is_async:
+                            for q in q_items:
+                                if q["key"] not in all_ak and q["normTitle"] not in all_at:
+                                    async_pending[q["key"]] = q
+                        elif cid:
+                            sync_pending[cid] = q_items
+            elif pt in ("function_call_output", "custom_tool_call_output"):
+                cid = str(p.get("call_id") or "")
+                if cid:
+                    sync_pending.pop(cid, None)
+    comb = list(async_pending.values()) + [x for lst in sync_pending.values() for x in lst]
+    return last_reply_raw, last_reply, last_user, last_tool, last_tool_ts, turn_open, comb, all_ak, all_at
 
 # 6. Codex sessions (strictly read-only SQLite + thread_turns + lock fds + rollout tail)
 CODEX_HELPER_RE = re.compile(r"codex-code-mode|app-server", re.I)
@@ -973,16 +1167,18 @@ for chome in codex_homes:
                     continue
                 seen_codex_ids.add(tid)
 
+                turn_id = None
                 turn_status = None
                 turn_started_at = None
                 turn_completed_at = None
                 if h_conn:
                     try:
                         tr = h_conn.execute(
-                            "SELECT status, started_at, completed_at FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1",
+                            "SELECT turn_id, status, started_at, completed_at FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1",
                             (tid,),
                         ).fetchone()
                         if tr:
+                            turn_id = str(tr["turn_id"] or "") or None
                             turn_status = str(tr["status"] or "")
                             if tr["started_at"] is not None:
                                 sa = float(tr["started_at"])
@@ -996,17 +1192,38 @@ for chome in codex_homes:
                 last_reply_raw = last_reply = last_user = last_tool = None
                 last_tool_ts = None
                 turn_open = None
+                tail_pq_items, tail_ak, tail_at = [], set(), set()
                 if rp and ((NOW - eff_ts) <= 24 * 3600 or turn_status == "inProgress" or is_locked):
-                    last_reply_raw, last_reply, last_user, last_tool, last_tool_ts, turn_open = parse_codex_rollout_tail(rp)
+                    last_reply_raw, last_reply, last_user, last_tool, last_tool_ts, turn_open, tail_pq_items, tail_ak, tail_at = parse_codex_rollout_tail(rp)
                 hist_entry = codex_last_prompt.get(tid)
                 if not last_user and hist_entry:
                     last_user = hist_entry[1]
 
                 age_min = max(0.0, (NOW - eff_ts) / 60.0)
                 has_child = tid in codex_task_child_tids
+                pending_q = None
+                turn_active = turn_status == "inProgress" and turn_completed_at is None and (is_locked or age_min <= 15.0)
+                if turn_active and h_conn and turn_id:
+                    try:
+                        db_items, db_ak, db_at = _find_codex_turn_pq(h_conn, tid, turn_id)
+                        merged_pq = {}
+                        for q in db_items:
+                            if q["key"] not in tail_ak and q["normTitle"] not in tail_at:
+                                merged_pq[q["key"]] = q
+                        for q in tail_pq_items:
+                            if q["key"] not in db_ak and q["normTitle"] not in db_at and q["key"] not in merged_pq:
+                                merged_pq[q["key"]] = q
+                        pending_q = _summarize_codex_pq(list(merged_pq.values()))
+                    except Exception:
+                        pending_q = _summarize_codex_pq(tail_pq_items)
+                elif tail_pq_items and (turn_status == "inProgress" or (turn_status is None and turn_open is not False) or (turn_completed_at is not None and rp_mt > turn_completed_at + 3.0 and turn_open is True)):
+                    pending_q = _summarize_codex_pq(tail_pq_items)
+
                 st = "idle"
-                if turn_status == "inProgress" and turn_completed_at is None and (is_locked or age_min <= 15.0):
-                    if age_min <= 15.0 or (is_locked and has_child):
+                if turn_active:
+                    if pending_q and age_min <= 720.0:
+                        st = "waiting_input"
+                    elif age_min <= 15.0 or (is_locked and has_child):
                         st = "running"
                     elif age_min <= 120.0:
                         st = "stalled"
@@ -1016,16 +1233,27 @@ for chome in codex_homes:
                     st = "errored"
                 elif turn_status in ("completed", "interrupted"):
                     if turn_completed_at is not None and rp_mt > turn_completed_at + 3.0 and age_min <= 1.5 and turn_open is True:
-                        st = "running"
+                        st = "waiting_input" if pending_q else "running"
+                    elif turn_status == "completed" and age_min <= 360.0 and last_reply_raw and asks_for_input(last_reply_raw):
+                        st = "waiting_input"
                     elif age_min <= 1440.0:
                         st = "completed"
                 else:
-                    if turn_open is True and (is_locked or age_min <= 10.0) and age_min <= 15.0:
+                    if turn_open is True and pending_q and (is_locked or age_min <= 180.0) and age_min <= 720.0:
+                        st = "waiting_input"
+                    elif turn_open is True and (is_locked or age_min <= 10.0) and age_min <= 15.0:
                         st = "running"
                     elif turn_open is False:
-                        st = "completed" if age_min <= 1440.0 else "idle"
+                        if age_min <= 360.0 and last_reply_raw and asks_for_input(last_reply_raw):
+                            st = "waiting_input"
+                        else:
+                            st = "completed" if age_min <= 1440.0 else "idle"
+                    elif pending_q and (is_locked or age_min <= 60.0):
+                        st = "waiting_input"
                     elif age_min <= 3.0:
                         st = "running"
+                    elif age_min <= 360.0 and last_reply_raw and asks_for_input(last_reply_raw):
+                        st = "waiting_input"
                     elif age_min <= 1440.0:
                         st = "completed"
 
@@ -1034,7 +1262,22 @@ for chome in codex_homes:
                 t_str = t_name or t_fallback or tid
                 base_preview = last_reply or last_user or clean_codex_text(d.get("preview") or d.get("first_user_message") or "", 240)
                 recent_tool = last_tool if (last_tool and (last_tool_ts is None or (NOW - last_tool_ts) <= 600)) else None
-                if st == "running":
+                concurrent_running = bool(
+                    st == "waiting_input"
+                    and pending_q
+                    and pending_q.get("asyncDelivery")
+                    and (has_child or age_min <= 2.0 or (last_tool_ts is not None and last_tool != "request_user_input_async" and (NOW - last_tool_ts) <= 120.0))
+                )
+                pq_text = None
+                if st == "waiting_input" and pending_q:
+                    cnt_tag = f"待回答 ({pending_q['count']})" if pending_q["count"] > 1 else "待回答"
+                    rt_show = recent_tool if (recent_tool and recent_tool != "request_user_input_async") else None
+                    run_tag = (f" | 后台并行 {rt_show}" if rt_show else " | 后台并行中") if concurrent_running else ""
+                    opt_tag = (" | 选项：" + " / ".join(pending_q["options"][:3])) if pending_q["options"] else ""
+                    pq_text = f"{cnt_tag}{run_tag} | {pending_q['title']}{opt_tag}"[:280]
+                if pq_text:
+                    p_str = pq_text
+                elif st == "running":
                     p_str = f"正在调用 {recent_tool} | {base_preview}" if recent_tool else (f"执行中 | {base_preview}" if base_preview else "正在执行中...")
                 else:
                     p_str = base_preview
@@ -1063,7 +1306,12 @@ for chome in codex_homes:
                         "turnStatus": turn_status,
                         "locked": is_locked,
                         "lastReply": last_reply,
-                        "activeTools": [recent_tool] if (st == "running" and recent_tool) else [],
+                        "activeTools": [recent_tool] if ((st == "running" or concurrent_running) and recent_tool) else [],
+                        "pendingQuestionId": pending_q["id"] if (st == "waiting_input" and pending_q) else None,
+                        "pendingQuestion": pq_text,
+                        "pendingQuestionCount": pending_q["count"] if (st == "waiting_input" and pending_q) else 0,
+                        "pendingQuestionOptions": pending_q["options"] if (st == "waiting_input" and pending_q) else [],
+                        "concurrentRunning": concurrent_running,
                         "transcriptPath": rp,
                         "transcriptFormat": "codex_jsonl" if rp else None,
                     },

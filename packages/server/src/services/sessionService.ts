@@ -580,12 +580,40 @@ const CODEX_HELPER_CHILD_RE = /codex-code-mode|app-server/i;
 const INJECTED_CODEX_USER_RE =
   /^\s*(?:<environment_context>|<permissions\b|<user_instructions>|<collaboration_mode>|#\s*AGENTS\.md\b|<turn_aborted>)/i;
 
+function formatCodexQuestionReplyText(raw: string): string | null {
+  const m = raw.match(/<send_user_message_question_reply>([\s\S]*?)<\/send_user_message_question_reply>/i);
+  if (!m) return null;
+  try {
+    const parsed = JSON.parse(m[1].trim()) as unknown;
+    if (Array.isArray(parsed)) {
+      const answers = parsed
+        .map((item) => {
+          if (item && typeof item === 'object' && 'answer' in item) {
+            const ans = (item as { answer?: unknown }).answer;
+            if (typeof ans === 'string' && ans.trim()) return ans.trim();
+            if (Array.isArray(ans)) return ans.map(String).filter(Boolean).join(', ');
+          }
+          return '';
+        })
+        .filter(Boolean);
+      if (answers.length > 0) return `已回答：${answers.join(' / ')}`;
+    }
+  } catch {
+    // ignore malformed reply JSON
+  }
+  return '已回答提问';
+}
+
 function cleanCodexSnippet(raw: string, maxLen = 260): string {
   if (!raw) return '';
   let s = raw
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&amp;/g, '&');
+  if (/<send_user_message_question_reply>/i.test(s)) {
+    const formatted = formatCodexQuestionReplyText(s);
+    if (formatted) return cleanSnippet(formatted, maxLen);
+  }
   const um = s.match(/<user_message>([\s\S]*?)<\/user_message>/i);
   if (um && um[1].trim()) {
     s = um[1];
@@ -595,6 +623,259 @@ function cleanCodexSnippet(raw: string, maxLen = 260): string {
     ''
   );
   return cleanSnippet(s, maxLen);
+}
+
+const CODEX_SYNC_QUESTION_TOOLS = new Set([
+  'request_user_input',
+  'ask_user',
+  'ask_question',
+  'request_permissions',
+]);
+
+export interface CodexPendingQuestion {
+  id: string;
+  callId: string;
+  count: number;
+  title: string;
+  options: string[];
+  asyncDelivery: boolean;
+}
+
+interface CodexPendingQuestionItem {
+  key: string;
+  callId: string;
+  title: string;
+  normTitle: string;
+  options: string[];
+  asyncDelivery: boolean;
+}
+
+function normalizeQuestionTitle(raw: string): string {
+  return raw.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 120);
+}
+
+function extractCodexQuestionItems(
+  rawQuestions: unknown,
+  callId: string,
+  asyncDelivery: boolean,
+  fallbackTitle?: string
+): CodexPendingQuestionItem[] {
+  const safeCallId = callId || `q_${Date.now()}`;
+  const out: CodexPendingQuestionItem[] = [];
+  if (Array.isArray(rawQuestions)) {
+    rawQuestions.forEach((entry, idx) => {
+      if (!entry || typeof entry !== 'object') return;
+      const obj = entry as {
+        title?: unknown;
+        question?: unknown;
+        prompt?: unknown;
+        header?: unknown;
+        options?: unknown;
+      };
+      const rawTitle =
+        typeof obj.title === 'string' && obj.title.trim()
+          ? obj.title
+          : typeof obj.question === 'string' && obj.question.trim()
+            ? obj.question
+            : typeof obj.prompt === 'string' && obj.prompt.trim()
+              ? obj.prompt
+              : typeof obj.header === 'string' && obj.header.trim()
+                ? obj.header
+                : '';
+      const title = cleanSnippet(rawTitle, 180);
+      if (!title) return;
+      const options: string[] = [];
+      if (Array.isArray(obj.options)) {
+        for (const opt of obj.options) {
+          if (options.length >= 4) break;
+          if (typeof opt === 'string' && opt.trim()) {
+            options.push(cleanSnippet(opt, 50));
+          } else if (opt && typeof opt === 'object') {
+            const o = opt as { label?: unknown; text?: unknown; title?: unknown };
+            const lbl =
+              typeof o.label === 'string'
+                ? o.label
+                : typeof o.text === 'string'
+                  ? o.text
+                  : typeof o.title === 'string'
+                    ? o.title
+                    : '';
+            if (lbl.trim()) options.push(cleanSnippet(lbl, 50));
+          }
+        }
+      }
+      out.push({
+        key: `${safeCallId}:${idx}`,
+        callId: safeCallId,
+        title,
+        normTitle: normalizeQuestionTitle(rawTitle),
+        options,
+        asyncDelivery,
+      });
+    });
+  }
+  if (out.length === 0 && fallbackTitle && fallbackTitle.trim()) {
+    const title = cleanSnippet(fallbackTitle, 180);
+    if (title) {
+      out.push({
+        key: `${safeCallId}:0`,
+        callId: safeCallId,
+        title,
+        normTitle: normalizeQuestionTitle(fallbackTitle),
+        options: [],
+        asyncDelivery,
+      });
+    }
+  }
+  return out;
+}
+
+function extractCodexQuestionReplies(rawText: string): {
+  answeredKeys: Set<string>;
+  answeredTitles: Set<string>;
+} {
+  const answeredKeys = new Set<string>();
+  const answeredTitles = new Set<string>();
+  if (!rawText.includes('send_user_message_question_reply')) {
+    return { answeredKeys, answeredTitles };
+  }
+  const re = /<send_user_message_question_reply>([\s\S]*?)<\/send_user_message_question_reply>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(rawText)) !== null) {
+    try {
+      const parsed = JSON.parse(m[1].trim()) as unknown;
+      if (!Array.isArray(parsed)) continue;
+      for (const entry of parsed) {
+        if (!entry || typeof entry !== 'object') continue;
+        const obj = entry as { questionItemId?: unknown; question?: unknown };
+        if (typeof obj.questionItemId === 'string' && obj.questionItemId.trim()) {
+          try {
+            const tuple = JSON.parse(obj.questionItemId) as unknown;
+            if (Array.isArray(tuple) && tuple.length >= 2 && typeof tuple[1] === 'string') {
+              const idx = typeof tuple[2] === 'number' && Number.isFinite(tuple[2]) ? tuple[2] : 0;
+              answeredKeys.add(`${tuple[1]}:${idx}`);
+            } else {
+              answeredKeys.add(obj.questionItemId.trim());
+            }
+          } catch {
+            answeredKeys.add(obj.questionItemId.trim());
+          }
+        }
+        if (typeof obj.question === 'string' && obj.question.trim()) {
+          answeredTitles.add(normalizeQuestionTitle(obj.question));
+        }
+      }
+    } catch {
+      // ignore malformed JSON reply block
+    }
+  }
+  return { answeredKeys, answeredTitles };
+}
+
+function applyCodexQuestionReplies(
+  pending: Map<string, CodexPendingQuestionItem>,
+  answeredKeys: Set<string>,
+  answeredTitles: Set<string>
+): void {
+  for (const key of answeredKeys) {
+    pending.delete(key);
+  }
+  if (answeredTitles.size > 0) {
+    for (const [key, item] of pending) {
+      if (answeredTitles.has(item.normTitle)) {
+        pending.delete(key);
+      }
+    }
+  }
+}
+
+function summarizePendingQuestions(
+  items: CodexPendingQuestionItem[]
+): CodexPendingQuestion | null {
+  if (items.length === 0) return null;
+  const syncItems = items.filter((i) => !i.asyncDelivery);
+  const chosen = syncItems.length > 0 ? syncItems[syncItems.length - 1] : items[items.length - 1];
+  return {
+    id: chosen.key,
+    callId: chosen.callId,
+    count: items.length,
+    title: chosen.title,
+    options: chosen.options,
+    asyncDelivery: chosen.asyncDelivery,
+  };
+}
+
+export function findCodexTurnPendingQuestions(
+  rows: Array<{ item_id?: string | null; item_type?: string | null; item_json?: string | null }>
+): {
+  pending: CodexPendingQuestion | null;
+  pendingItems: CodexPendingQuestionItem[];
+  answeredKeys: Set<string>;
+  answeredTitles: Set<string>;
+} {
+  const pendingMap = new Map<string, CodexPendingQuestionItem>();
+  const allAnsweredKeys = new Set<string>();
+  const allAnsweredTitles = new Set<string>();
+
+  for (const row of rows) {
+    if (!row.item_json) continue;
+    try {
+      const obj = JSON.parse(row.item_json) as {
+        id?: string;
+        type?: string;
+        delivery?: string;
+        text?: string;
+        questions?: unknown;
+        content?: Array<{ text?: string }>;
+      };
+      const itype = row.item_type || obj.type || '';
+      if (itype === 'agentMessage' && Array.isArray(obj.questions) && obj.questions.length > 0) {
+        const callId = String(obj.id || row.item_id || '');
+        const asyncDelivery = obj.delivery === 'async' || !obj.delivery;
+        for (const q of extractCodexQuestionItems(obj.questions, callId, asyncDelivery, obj.text)) {
+          pendingMap.set(q.key, q);
+        }
+      } else if (itype === 'userMessage') {
+        const parts: string[] = [];
+        if (typeof obj.text === 'string') parts.push(obj.text);
+        if (Array.isArray(obj.content)) {
+          for (const c of obj.content) {
+            if (typeof c?.text === 'string') parts.push(c.text);
+          }
+        }
+        const joined = parts.join('\n');
+        if (joined.includes('send_user_message_question_reply')) {
+          const { answeredKeys, answeredTitles } = extractCodexQuestionReplies(joined);
+          for (const k of answeredKeys) allAnsweredKeys.add(k);
+          for (const t of answeredTitles) allAnsweredTitles.add(t);
+          applyCodexQuestionReplies(pendingMap, answeredKeys, answeredTitles);
+        }
+      }
+    } catch {
+      // ignore malformed item_json
+    }
+  }
+  const pendingItems = Array.from(pendingMap.values());
+  return {
+    pending: summarizePendingQuestions(pendingItems),
+    pendingItems,
+    answeredKeys: allAnsweredKeys,
+    answeredTitles: allAnsweredTitles,
+  };
+}
+
+export function formatCodexPendingQuestion(
+  q: CodexPendingQuestion,
+  options: { concurrentRunning?: boolean; recentTool?: string | null } = {}
+): string {
+  const countTag = q.count > 1 ? `待回答 (${q.count})` : '待回答';
+  const runTag = options.concurrentRunning
+    ? options.recentTool
+      ? ` | 后台并行 ${options.recentTool}`
+      : ' | 后台并行中'
+    : '';
+  const optTag = q.options.length > 0 ? ` | 选项：${q.options.slice(0, 3).join(' / ')}` : '';
+  return `${countTag}${runTag} | ${q.title}${optTag}`.slice(0, 280);
 }
 
 export function findCodexLockStates(
@@ -663,18 +944,36 @@ export function findCodexLockStates(
 
 export interface CodexRolloutTail {
   lastReply: string | null;
+  lastReplyRaw: string | null;
   lastUser: string | null;
   lastTool: string | null;
   lastToolMs: number | null;
   turnOpen: boolean | null;
+  pendingQuestion: CodexPendingQuestion | null;
+  pendingItems: CodexPendingQuestionItem[];
+  answeredKeys: Set<string>;
+  answeredTitles: Set<string>;
 }
 
 export function parseCodexRolloutTail(lines: string[]): CodexRolloutTail {
   let lastReply: string | null = null;
+  let lastReplyRaw: string | null = null;
   let lastUser: string | null = null;
   let lastTool: string | null = null;
   let lastToolMs: number | null = null;
   let turnOpen: boolean | null = null;
+  const syncPending = new Map<string, CodexPendingQuestionItem[]>();
+  const asyncPending = new Map<string, CodexPendingQuestionItem>();
+  const allAnsweredKeys = new Set<string>();
+  const allAnsweredTitles = new Set<string>();
+
+  const handleReplyText = (txt: string) => {
+    if (!txt.includes('send_user_message_question_reply')) return;
+    const { answeredKeys, answeredTitles } = extractCodexQuestionReplies(txt);
+    for (const k of answeredKeys) allAnsweredKeys.add(k);
+    for (const t of answeredTitles) allAnsweredTitles.add(t);
+    applyCodexQuestionReplies(asyncPending, answeredKeys, answeredTitles);
+  };
 
   for (const line of lines) {
     if (!line.startsWith('{')) continue;
@@ -686,9 +985,19 @@ export function parseCodexRolloutTail(lines: string[]): CodexRolloutTail {
           type?: string;
           role?: string;
           name?: string;
+          call_id?: string;
+          arguments?: string | Record<string, unknown>;
+          input?: string | Record<string, unknown>;
           message?: string;
           last_agent_message?: string;
           content?: Array<{ text?: string }>;
+          item?: {
+            type?: string;
+            id?: string;
+            delivery?: string;
+            questions?: unknown;
+            content?: Array<{ text?: string }>;
+          };
         };
       };
       const ot = obj.type;
@@ -698,12 +1007,18 @@ export function parseCodexRolloutTail(lines: string[]): CodexRolloutTail {
       if (ot === 'event_msg') {
         if (pt === 'task_started' || pt === 'turn_started') {
           turnOpen = true;
+          syncPending.clear();
+          asyncPending.clear();
         } else if (pt === 'task_complete' || pt === 'turn_complete' || pt === 'turn_aborted') {
           turnOpen = false;
+          syncPending.clear();
+          asyncPending.clear();
           if (typeof p.last_agent_message === 'string' && p.last_agent_message.trim()) {
+            lastReplyRaw = p.last_agent_message.trim();
             lastReply = cleanCodexSnippet(p.last_agent_message, 240);
           }
         } else if (pt === 'agent_message' && typeof p.message === 'string' && p.message.trim()) {
+          lastReplyRaw = p.message.trim();
           lastReply = cleanCodexSnippet(p.message, 240);
         } else if (
           pt === 'user_message' &&
@@ -711,8 +1026,28 @@ export function parseCodexRolloutTail(lines: string[]): CodexRolloutTail {
           p.message.trim() &&
           !INJECTED_CODEX_USER_RE.test(p.message)
         ) {
+          handleReplyText(p.message);
           const cleaned = cleanCodexSnippet(p.message, 220);
           if (cleaned) lastUser = cleaned;
+        } else if (pt === 'item_completed' && p.item && typeof p.item === 'object') {
+          const it = p.item;
+          const itTxt = Array.isArray(it.content)
+            ? it.content
+                .map((c) => (typeof c?.text === 'string' ? c.text : ''))
+                .filter((t) => t.trim().length > 0)
+                .join('\n')
+                .trim()
+            : '';
+          if (it.type === 'AgentMessage' && Array.isArray(it.questions) && it.questions.length > 0) {
+            const cid = String(it.id || '');
+            for (const q of extractCodexQuestionItems(it.questions, cid, it.delivery !== 'sync', itTxt)) {
+              if (!allAnsweredKeys.has(q.key) && !allAnsweredTitles.has(q.normTitle)) {
+                asyncPending.set(q.key, q);
+              }
+            }
+          } else if (it.type === 'UserMessage' && itTxt) {
+            handleReplyText(itTxt);
+          }
         }
       } else if (ot === 'response_item') {
         if (pt === 'message' && Array.isArray(p.content)) {
@@ -723,22 +1058,85 @@ export function parseCodexRolloutTail(lines: string[]): CodexRolloutTail {
             .trim();
           if (!rawTxt) continue;
           if (p.role === 'assistant') {
+            lastReplyRaw = rawTxt;
             lastReply = cleanCodexSnippet(rawTxt, 240);
           } else if (p.role === 'user' && !INJECTED_CODEX_USER_RE.test(rawTxt)) {
+            handleReplyText(rawTxt);
             const cleaned = cleanCodexSnippet(rawTxt, 220);
             if (cleaned) lastUser = cleaned;
           }
         } else if ((pt === 'custom_tool_call' || pt === 'function_call') && p.name) {
-          lastTool = String(p.name).trim();
+          const toolName = String(p.name).trim();
+          lastTool = toolName;
           const parsedTs = obj.timestamp ? Date.parse(obj.timestamp) : NaN;
           lastToolMs = Number.isNaN(parsedTs) ? null : parsedTs;
+          const callId = typeof p.call_id === 'string' ? p.call_id : '';
+          if (toolName === 'request_user_input_async' || CODEX_SYNC_QUESTION_TOOLS.has(toolName)) {
+            let parsedArgs: Record<string, unknown> | null = null;
+            const rawArg = p.arguments ?? p.input;
+            if (typeof rawArg === 'string' && rawArg.trim().startsWith('{')) {
+              try {
+                parsedArgs = JSON.parse(rawArg) as Record<string, unknown>;
+              } catch {
+                parsedArgs = null;
+              }
+            } else if (rawArg && typeof rawArg === 'object') {
+              parsedArgs = rawArg as Record<string, unknown>;
+            }
+            const fallback =
+              typeof parsedArgs?.reason === 'string'
+                ? parsedArgs.reason
+                : typeof parsedArgs?.message === 'string'
+                  ? parsedArgs.message
+                  : typeof parsedArgs?.question === 'string'
+                    ? parsedArgs.question
+                    : `等待用户确认 (${toolName})`;
+            const isAsync = toolName === 'request_user_input_async';
+            const qItems = extractCodexQuestionItems(
+              parsedArgs?.questions,
+              callId || `${toolName}_${parsedTs || 0}`,
+              isAsync,
+              fallback
+            );
+            if (isAsync) {
+              for (const q of qItems) {
+                if (!allAnsweredKeys.has(q.key) && !allAnsweredTitles.has(q.normTitle)) {
+                  asyncPending.set(q.key, q);
+                }
+              }
+            } else if (callId) {
+              syncPending.set(callId, qItems);
+            }
+          }
+        } else if (
+          (pt === 'function_call_output' || pt === 'custom_tool_call_output') &&
+          typeof p.call_id === 'string' &&
+          p.call_id
+        ) {
+          syncPending.delete(p.call_id);
         }
       }
     } catch {
       // ignore malformed lines
     }
   }
-  return { lastReply, lastUser, lastTool, lastToolMs, turnOpen };
+
+  const combinedItems: CodexPendingQuestionItem[] = [
+    ...Array.from(asyncPending.values()),
+    ...Array.from(syncPending.values()).flat(),
+  ];
+  return {
+    lastReply,
+    lastReplyRaw,
+    lastUser,
+    lastTool,
+    lastToolMs,
+    turnOpen,
+    pendingQuestion: summarizePendingQuestions(combinedItems),
+    pendingItems: combinedItems,
+    answeredKeys: allAnsweredKeys,
+    answeredTitles: allAnsweredTitles,
+  };
 }
 
 export function classifyCodexSessionStatus(params: {
@@ -750,6 +1148,8 @@ export function classifyCodexSessionStatus(params: {
   rolloutTurnOpen: boolean | null;
   isLocked: boolean;
   hasLiveTaskChild: boolean;
+  hasPendingQuestion?: boolean;
+  lastReplyRaw?: string | null;
 }): SessionStatus {
   const {
     ageMin,
@@ -760,9 +1160,12 @@ export function classifyCodexSessionStatus(params: {
     rolloutTurnOpen,
     isLocked,
     hasLiveTaskChild,
+    hasPendingQuestion = false,
+    lastReplyRaw = null,
   } = params;
   const activeWin = Math.max(stalledMin, 15);
   if (turnStatus === 'inProgress' && turnCompletedMs === null && (isLocked || ageMin <= activeWin)) {
+    if (hasPendingQuestion && ageMin <= 720) return 'waiting_input';
     if (ageMin <= activeWin || (isLocked && hasLiveTaskChild)) return 'running';
     if (ageMin <= 120) return 'stalled';
     return 'idle';
@@ -777,17 +1180,33 @@ export function classifyCodexSessionStatus(params: {
       ageMin <= 1.5 &&
       rolloutTurnOpen === true
     ) {
-      return 'running';
+      return hasPendingQuestion ? 'waiting_input' : 'running';
+    }
+    if (
+      turnStatus === 'completed' &&
+      ageMin <= 360 &&
+      lastReplyRaw &&
+      isReplyAskingForInput(lastReplyRaw)
+    ) {
+      return 'waiting_input';
     }
     return ageMin <= 1440 ? 'completed' : 'idle';
+  }
+  if (rolloutTurnOpen === true && hasPendingQuestion && (isLocked || ageMin <= 180) && ageMin <= 720) {
+    return 'waiting_input';
   }
   if (rolloutTurnOpen === true && (isLocked || ageMin <= 10) && ageMin <= activeWin) {
     return 'running';
   }
   if (rolloutTurnOpen === false) {
+    if (ageMin <= 360 && lastReplyRaw && isReplyAskingForInput(lastReplyRaw)) {
+      return 'waiting_input';
+    }
     return ageMin <= 1440 ? 'completed' : 'idle';
   }
+  if (hasPendingQuestion && (isLocked || ageMin <= 60)) return 'waiting_input';
   if (ageMin <= 3) return 'running';
+  if (ageMin <= 360 && lastReplyRaw && isReplyAskingForInput(lastReplyRaw)) return 'waiting_input';
   return ageMin <= 1440 ? 'completed' : 'idle';
 }
 
@@ -1329,7 +1748,17 @@ export class SessionService {
       if (!histRo) return null;
       try {
         return histRo.prepare(
-          'SELECT status, started_at, completed_at FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1'
+          'SELECT turn_id, status, started_at, completed_at FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1'
+        );
+      } catch {
+        return null;
+      }
+    })();
+    const histItemsStmt = (() => {
+      if (!histRo) return null;
+      try {
+        return histRo.prepare(
+          "SELECT item_id, item_type, item_json FROM thread_items WHERE thread_id = ? AND turn_id = ? AND item_type IN ('agentMessage', 'userMessage') ORDER BY rollout_ordinal ASC"
         );
       } catch {
         return null;
@@ -1420,15 +1849,22 @@ export class SessionService {
         const isLocked = this.cachedCodexLockedTids.has(extId);
         const hasLiveTaskChild = this.cachedCodexTaskChildTids.has(extId);
 
+        let turnId: string | null = null;
         let turnStatus: string | null = null;
         let turnStartedMs: number | null = null;
         let turnCompletedMs: number | null = null;
         if (histStmt && (ageMin <= 36 * 60 || isLocked)) {
           try {
             const tr = histStmt.get(extId) as
-              | { status?: string; started_at?: number | null; completed_at?: number | null }
+              | {
+                  turn_id?: string | null;
+                  status?: string;
+                  started_at?: number | null;
+                  completed_at?: number | null;
+                }
               | undefined;
             if (tr) {
+              turnId = tr.turn_id ? String(tr.turn_id) : null;
               turnStatus = tr.status ? String(tr.status) : null;
               if (typeof tr.started_at === 'number') {
                 turnStartedMs = tr.started_at > 1e12 ? tr.started_at : tr.started_at * 1000;
@@ -1446,6 +1882,54 @@ export class SessionService {
         if (rolloutPath && (ageMin <= 24 * 60 || turnStatus === 'inProgress' || isLocked)) {
           tail = parseCodexRolloutTail(readLogTail(rolloutPath, 100, 180_000));
         }
+
+        // Authoritative turn-level pending question detection (survives 400KB+ parallel exec tool logs)
+        let pendingQuestion: CodexPendingQuestion | null = null;
+        const turnActive =
+          turnStatus === 'inProgress' &&
+          turnCompletedMs === null &&
+          (isLocked || ageMin <= Math.max(stalledMin, 15));
+        if (turnActive && histItemsStmt && turnId) {
+          try {
+            const itemRows = histItemsStmt.all(extId, turnId) as Array<{
+              item_id?: string | null;
+              item_type?: string | null;
+              item_json?: string | null;
+            }>;
+            const dbQ = findCodexTurnPendingQuestions(itemRows);
+            const merged = new Map<string, CodexPendingQuestionItem>();
+            for (const q of dbQ.pendingItems) {
+              if (
+                tail &&
+                (tail.answeredKeys.has(q.key) || tail.answeredTitles.has(q.normTitle))
+              ) {
+                continue;
+              }
+              merged.set(q.key, q);
+            }
+            if (tail) {
+              for (const q of tail.pendingItems) {
+                if (dbQ.answeredKeys.has(q.key) || dbQ.answeredTitles.has(q.normTitle)) {
+                  continue;
+                }
+                if (!merged.has(q.key)) merged.set(q.key, q);
+              }
+            }
+            pendingQuestion = summarizePendingQuestions(Array.from(merged.values()));
+          } catch {
+            pendingQuestion = tail?.pendingQuestion ?? null;
+          }
+        } else if (
+          tail?.pendingQuestion &&
+          (turnStatus === 'inProgress' ||
+            (turnStatus === null && tail.turnOpen !== false) ||
+            (turnCompletedMs !== null &&
+              rolloutMtimeMs > turnCompletedMs + 3000 &&
+              tail.turnOpen === true))
+        ) {
+          pendingQuestion = tail.pendingQuestion;
+        }
+
         const histPrompt = lastPromptBySid.get(extId);
         const lastUser = tail?.lastUser ?? histPrompt?.text ?? null;
 
@@ -1458,6 +1942,8 @@ export class SessionService {
           rolloutTurnOpen: tail?.turnOpen ?? null,
           isLocked,
           hasLiveTaskChild,
+          hasPendingQuestion: Boolean(pendingQuestion),
+          lastReplyRaw: tail?.lastReplyRaw ?? null,
         });
 
         const cleanName = typeof r.name === 'string' ? cleanCodexSnippet(r.name, 120) : '';
@@ -1471,14 +1957,33 @@ export class SessionService {
           tail?.lastTool && (tail.lastToolMs === null || nowMs - tail.lastToolMs <= 10 * 60_000)
             ? tail.lastTool
             : null;
+        const concurrentRunning = Boolean(
+          status === 'waiting_input' &&
+            pendingQuestion?.asyncDelivery &&
+            (hasLiveTaskChild ||
+              ageMin <= 2 ||
+              (tail?.lastToolMs !== null &&
+                tail?.lastToolMs !== undefined &&
+                tail.lastTool !== 'request_user_input_async' &&
+                nowMs - tail.lastToolMs <= 120_000))
+        );
+        const pendingQuestionText =
+          status === 'waiting_input' && pendingQuestion
+            ? formatCodexPendingQuestion(pendingQuestion, {
+                concurrentRunning,
+                recentTool:
+                  recentTool && recentTool !== 'request_user_input_async' ? recentTool : null,
+              })
+            : null;
         const preview =
-          status === 'running'
+          pendingQuestionText ??
+          (status === 'running'
             ? recentTool
               ? `正在调用 ${recentTool} | ${basePreview}`
               : basePreview
                 ? `执行中 | ${basePreview}`
                 : '正在执行中...'
-            : basePreview;
+            : basePreview);
         const userInputMs = turnStartedMs ?? (histPrompt && histPrompt.tsMs > 0 ? histPrompt.tsMs : effectiveMs);
 
         results.push({
@@ -1504,7 +2009,14 @@ export class SessionService {
             turnStatus,
             locked: isLocked,
             lastReply: tail?.lastReply ?? null,
-            activeTools: status === 'running' && recentTool ? [recentTool] : [],
+            activeTools:
+              (status === 'running' || concurrentRunning) && recentTool ? [recentTool] : [],
+            pendingQuestionId: status === 'waiting_input' ? (pendingQuestion?.id ?? null) : null,
+            pendingQuestion: pendingQuestionText,
+            pendingQuestionCount: status === 'waiting_input' ? (pendingQuestion?.count ?? 0) : 0,
+            pendingQuestionOptions:
+              status === 'waiting_input' ? (pendingQuestion?.options ?? []) : [],
+            concurrentRunning,
             transcriptPath: rolloutPath,
             transcriptFormat: rolloutPath ? 'codex_jsonl' : null,
           },

@@ -96,6 +96,7 @@ interface SessionBaselineEntry {
   status: SessionStatus;
   lastActivityAt: string;
   observedRunningSinceMs: number | null;
+  pendingQuestionId: string | null;
 }
 
 interface TokenWindowEntry {
@@ -618,6 +619,10 @@ export class WatchdogService {
           status: s.status,
           lastActivityAt: s.lastActivityAt,
           observedRunningSinceMs: s.status === 'running' ? nowMs : null,
+          pendingQuestionId:
+            typeof s.sourceMeta.pendingQuestionId === 'string' && s.sourceMeta.pendingQuestionId
+              ? s.sourceMeta.pendingQuestionId
+              : null,
         });
         if (s.tokensUsed > 0) {
           this.tokenWindow.set(s.id, { tokens: s.tokensUsed, recordedAtMs: nowMs });
@@ -679,17 +684,24 @@ export class WatchdogService {
         }
       } else if (
         !settings.killSwitch &&
-        wasRunning &&
-        (s.status === 'waiting_input' || s.status === 'stalled') &&
-        settings.notifyOnWaitingInput
+        settings.notifyOnWaitingInput &&
+        ((wasRunning && (s.status === 'waiting_input' || s.status === 'stalled')) ||
+          (s.status === 'waiting_input' &&
+            typeof s.sourceMeta.pendingQuestionId === 'string' &&
+            s.sourceMeta.pendingQuestionId.length > 0 &&
+            prev !== undefined &&
+            prev.pendingQuestionId !== s.sourceMeta.pendingQuestionId))
       ) {
         const isStalled = s.status === 'stalled';
-        const snippet = String(s.sourceMeta.lastReply || s.preview || '等待你的下一步指示').slice(
-          0,
-          240
-        );
+        const waitAnchor =
+          typeof s.sourceMeta.pendingQuestionId === 'string' && s.sourceMeta.pendingQuestionId
+            ? s.sourceMeta.pendingQuestionId
+            : s.lastActivityAt;
+        const snippet = String(
+          s.sourceMeta.pendingQuestion || s.sourceMeta.lastReply || s.preview || '等待你的下一步指示'
+        ).slice(0, 260);
         await this.notifier.notify({
-          dedupKey: `session_wait:${s.id}:${s.lastActivityAt}`,
+          dedupKey: `session_wait:${s.id}:${waitAnchor}`,
           priority: 'P1',
           cardTemplate: 'orange',
           title: `${hostTag}${isStalled ? '会话停滞' : '等你拍板'}：${s.title.slice(0, 44)}`,
@@ -734,6 +746,10 @@ export class WatchdogService {
         lastActivityAt: s.lastActivityAt,
         observedRunningSinceMs:
           s.status === 'running' ? (prev?.observedRunningSinceMs ?? nowMs) : null,
+        pendingQuestionId:
+          typeof s.sourceMeta.pendingQuestionId === 'string' && s.sourceMeta.pendingQuestionId
+            ? s.sourceMeta.pendingQuestionId
+            : null,
       });
     }
   }

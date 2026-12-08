@@ -27,6 +27,7 @@ import {
   classifyCodexSessionStatus,
   parseCodexRolloutTail,
   findCodexLockStates,
+  findCodexTurnPendingQuestions,
   normalizeWorkspaceUri,
 } from '../src/services/sessionService.js';
 import {
@@ -1468,6 +1469,327 @@ describe('Codex session liveness, thread naming & rollout transcript parsing', (
     expect(detail?.recentTranscript.some((l) => l.includes('你] Verify the latest spreadsheet'))).toBe(true);
     expect(detail?.recentTranscript.some((l) => l.includes('助手] Found 213 paired rows'))).toBe(true);
     expect(detail?.recentTranscript.some((l) => l.includes('工具] exec'))).toBe(true);
+    appDb.close();
+  });
+
+  it('detects Codex request_user_input_async past 400KB rollout eviction, sync Plan-mode questions, multi-question replies, and stable ack/notify dedup', async () => {
+    // 1. Synchronous blocking request_user_input in rollout tail
+    const nowIso = new Date().toISOString();
+    const syncOpenLines = [
+      JSON.stringify({ timestamp: nowIso, type: 'event_msg', payload: { type: 'task_started' } }),
+      JSON.stringify({
+        timestamp: nowIso,
+        type: 'response_item',
+        payload: {
+          type: 'function_call',
+          name: 'request_user_input',
+          call_id: 'call_sync_1',
+          arguments: JSON.stringify({
+            questions: [
+              {
+                question: 'Which deployment target should be used?',
+                options: [{ label: 'Staging' }, { label: 'Production' }],
+              },
+            ],
+          }),
+        },
+      }),
+    ];
+    const parsedOpen = parseCodexRolloutTail(syncOpenLines);
+    expect(parsedOpen.pendingQuestion?.id).toBe('call_sync_1:0');
+    expect(parsedOpen.pendingQuestion?.asyncDelivery).toBe(false);
+    expect(parsedOpen.pendingQuestion?.options).toEqual(['Staging', 'Production']);
+
+    const parsedClosed = parseCodexRolloutTail([
+      ...syncOpenLines,
+      JSON.stringify({
+        timestamp: nowIso,
+        type: 'response_item',
+        payload: { type: 'function_call_output', call_id: 'call_sync_1', output: '{"Staging":true}' },
+      }),
+    ]);
+    expect(parsedClosed.pendingQuestion).toBeNull();
+
+    // 2. Async multi-question partial & full reply resolution in thread_items
+    const multiAskRow = {
+      item_id: 'call_multi',
+      item_type: 'agentMessage',
+      item_json: JSON.stringify({
+        type: 'agentMessage',
+        id: 'call_multi',
+        delivery: 'async',
+        questions: [
+          { title: 'Allow foreground window focus?', options: ['Yes, briefly', 'No'] },
+          { title: 'Retry failed batch automatically?', options: ['Retry', 'Skip'] },
+        ],
+      }),
+    };
+    const r0 = findCodexTurnPendingQuestions([multiAskRow]);
+    expect(r0.pending?.count).toBe(2);
+
+    const partialReplyRow = {
+      item_id: 'msg_reply_0',
+      item_type: 'userMessage',
+      item_json: JSON.stringify({
+        type: 'userMessage',
+        content: [
+          {
+            type: 'text',
+            text: `<send_user_message_question_reply>\n${JSON.stringify([
+              {
+                answer: 'Yes, briefly',
+                question: 'Allow foreground window focus?',
+                questionItemId: JSON.stringify(['request_user_input_async', 'call_multi', 0]),
+              },
+            ])}\n</send_user_message_question_reply>`,
+          },
+        ],
+      }),
+    };
+    const r1 = findCodexTurnPendingQuestions([multiAskRow, partialReplyRow]);
+    expect(r1.pending?.count).toBe(1);
+    expect(r1.pending?.id).toBe('call_multi:1');
+
+    const fullReplyRow = {
+      item_id: 'msg_reply_1',
+      item_type: 'userMessage',
+      item_json: JSON.stringify({
+        type: 'userMessage',
+        content: [
+          {
+            type: 'text',
+            text: `<send_user_message_question_reply>\n${JSON.stringify([
+              {
+                answer: 'Retry',
+                question: 'Retry failed batch automatically?',
+                questionItemId: JSON.stringify(['request_user_input_async', 'call_multi', 1]),
+              },
+            ])}\n</send_user_message_question_reply>`,
+          },
+        ],
+      }),
+    };
+    expect(findCodexTurnPendingQuestions([multiAskRow, partialReplyRow, fullReplyRow]).pending).toBeNull();
+
+    // 3. End-to-end SessionService with request_user_input_async evicted by >240KB of parallel exec calls
+    const tmpHome = makeTempHome();
+    const codexDir = path.join(tmpHome, '.codex');
+    const sessDir = path.join(codexDir, 'sessions', '2026', '12', '08');
+    fs.mkdirSync(sessDir, { recursive: true });
+    const tid = '01a28888-1111-7222-8333-444455557777';
+    const rolloutPath = path.join(sessDir, `rollout-2026-12-08T10-00-00-${tid}.jsonl`);
+    const nowMs = Date.now();
+    const filler = 'x'.repeat(2200);
+    const bigRollout: string[] = [
+      JSON.stringify({ timestamp: nowIso, type: 'event_msg', payload: { type: 'task_started' } }),
+      JSON.stringify({
+        timestamp: nowIso,
+        type: 'response_item',
+        payload: {
+          type: 'function_call',
+          name: 'request_user_input_async',
+          call_id: 'call_async_evicted',
+          arguments: JSON.stringify({
+            questions: [{ title: 'Can I focus the browser briefly?', options: ['Allow briefly', 'I will do it'] }],
+          }),
+        },
+      }),
+      JSON.stringify({
+        timestamp: nowIso,
+        type: 'response_item',
+        payload: { type: 'function_call_output', call_id: 'call_async_evicted', output: '{"accepted":true}' },
+      }),
+    ];
+    for (let i = 0; i < 130; i += 1) {
+      bigRollout.push(
+        JSON.stringify({
+          timestamp: nowIso,
+          type: 'response_item',
+          payload: { type: 'custom_tool_call', name: 'exec', call_id: `exec_${i}`, input: filler },
+        })
+      );
+      bigRollout.push(
+        JSON.stringify({
+          timestamp: nowIso,
+          type: 'response_item',
+          payload: { type: 'custom_tool_call_output', call_id: `exec_${i}`, output: 'ok' },
+        })
+      );
+    }
+    fs.writeFileSync(rolloutPath, bigRollout.join('\n') + '\n');
+
+    const stateDb = createDatabase(path.join(codexDir, 'state_5.sqlite'));
+    stateDb.db.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, name TEXT, title TEXT, preview TEXT, first_user_message TEXT,
+        cwd TEXT, model TEXT, reasoning_effort TEXT, tokens_used INTEGER, git_branch TEXT,
+        updated_at INTEGER, updated_at_ms INTEGER, rollout_path TEXT, source TEXT, archived INTEGER DEFAULT 0
+      );
+    `);
+    stateDb.db
+      .prepare(`INSERT INTO threads VALUES (?, 'Demo Async Thread', 'Demo', 'Demo', 'Demo', ?, 'gpt-6', 'high', 50000, 'main', ?, ?, ?, 'cli', 0)`)
+      .run(tid, tmpHome, Math.floor(nowMs / 1000), nowMs, rolloutPath);
+    stateDb.close();
+
+    const histDb = createDatabase(path.join(codexDir, 'thread_history_1.sqlite'));
+    histDb.db.exec(`
+      CREATE TABLE thread_turns (
+        thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER, status TEXT, started_at INTEGER, completed_at INTEGER
+      );
+      CREATE TABLE thread_items (
+        thread_id TEXT, turn_id TEXT, item_id TEXT, item_type TEXT, rollout_ordinal INTEGER, item_json TEXT
+      );
+    `);
+    histDb.db
+      .prepare(`INSERT INTO thread_turns VALUES (?, 'turn-async', 1, 'inProgress', ?, NULL)`)
+      .run(tid, Math.floor((nowMs - 300_000) / 1000));
+    histDb.db
+      .prepare(`INSERT INTO thread_items VALUES (?, 'turn-async', 'call_async_evicted', 'agentMessage', 10, ?)`)
+      .run(
+        tid,
+        JSON.stringify({
+          type: 'agentMessage',
+          id: 'call_async_evicted',
+          delivery: 'async',
+          questions: [{ title: 'Can I focus the browser briefly?', options: ['Allow briefly', 'I will do it'] }],
+        })
+      );
+    histDb.close();
+
+    const appDb = createDatabase(':memory:');
+    const svc = new SessionService(appDb, tmpHome);
+    const { sessions: sBefore } = svc.refreshFast();
+    const waitSess = sBefore.find((x) => x.externalId === tid);
+    expect(waitSess?.status).toBe('waiting_input');
+    expect(waitSess?.sourceMeta.pendingQuestionId).toBe('call_async_evicted:0');
+    expect(waitSess?.sourceMeta.concurrentRunning).toBe(true);
+    expect(waitSess?.preview).toContain('Can I focus the browser briefly?');
+    expect(waitSess?.preview).toContain('Allow briefly');
+
+    // Inbox item uses stable pendingQuestionId so ack survives concurrent lastActivityAt ticks
+    const registry = new RuntimeRegistryService(appDb, []);
+    const taskSvc = new TaskService(appDb, tmpHome);
+    const notifier = new NotificationService(appDb, tmpHome);
+    const notifySpy = vi.spyOn(notifier, 'notify').mockResolvedValue({
+      ok: true,
+      suppressed: false,
+      channels: { macOs: { ok: true }, botmuxFeishu: { ok: true } },
+    } as never);
+    const watchdog = new WatchdogService(appDb, registry, svc, taskSvc, notifier, { homeDir: tmpHome });
+    const usageSvc = new UsageService(tmpHome);
+    const taskRunner = new TaskRunnerService(appDb, taskSvc, notifier);
+    const inboxDigest = new InboxDigestService(
+      {
+        db: appDb,
+        runtimeRegistry: registry,
+        sessionService: svc,
+        taskService: taskSvc,
+        watchdog,
+        usageService: usageSvc,
+        taskRunner,
+        notifier,
+      },
+      tmpHome
+    );
+
+    const snap1 = await inboxDigest.getInboxSnapshot();
+    const waitItem1 = snap1.items.find((i) => i.sessionId === `codex:${tid}`);
+    expect(waitItem1?.bucket).toBe('p1_waiting');
+    expect(waitItem1?.id).toBe(`session_wait:codex:${tid}:call_async_evicted:0`);
+    expect(waitItem1?.pendingQuestionCount).toBe(1);
+    expect(waitItem1?.concurrentRunning).toBe(true);
+    inboxDigest.ackItem(waitItem1!.id, 'ack');
+
+    // Advance lastActivityAt while same question remains pending -> ack must hold!
+    const laterIso = new Date(nowMs + 15_000).toISOString();
+    appDb.db.prepare('UPDATE sessions SET last_activity_at = ? WHERE id = ?').run(laterIso, `codex:${tid}`);
+    const snap2 = await inboxDigest.getInboxSnapshot();
+    expect(snap2.items.some((i) => i.sessionId === `codex:${tid}` && !i.acked)).toBe(false);
+
+    // Watchdog fires once on running -> waiting_input, suppresses ticks on same question, fires again on new question
+    const baseRunning = { ...waitSess!, status: 'running' as const, sourceMeta: { ...waitSess!.sourceMeta, pendingQuestionId: null } };
+    await watchdog.evaluateSessionTransitions([baseRunning], nowMs);
+    await watchdog.evaluateSessionTransitions([waitSess!], nowMs + 5_000);
+    await watchdog.evaluateSessionTransitions([{ ...waitSess!, lastActivityAt: laterIso }], nowMs + 15_000);
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    await watchdog.evaluateSessionTransitions(
+      [
+        {
+          ...waitSess!,
+          lastActivityAt: new Date(nowMs + 25_000).toISOString(),
+          sourceMeta: { ...waitSess!.sourceMeta, pendingQuestionId: 'call_async_next:0', pendingQuestion: '待回答 | Second question?' },
+        },
+      ],
+      nowMs + 25_000
+    );
+    expect(notifySpy).toHaveBeenCalledTimes(2);
+
+    // Once reply lands in rollout/thread_items, status immediately returns to running
+    const histDb2 = createDatabase(path.join(codexDir, 'thread_history_1.sqlite'));
+    histDb2.db
+      .prepare(`INSERT INTO thread_items VALUES (?, 'turn-async', 'msg_reply', 'userMessage', 300, ?)`)
+      .run(
+        tid,
+        JSON.stringify({
+          type: 'userMessage',
+          content: [
+            {
+              type: 'text',
+              text: `<send_user_message_question_reply>\n${JSON.stringify([
+                {
+                  answer: 'Allow briefly',
+                  question: 'Can I focus the browser briefly?',
+                  questionItemId: JSON.stringify(['request_user_input_async', 'call_async_evicted', 0]),
+                },
+              ])}\n</send_user_message_question_reply>`,
+            },
+          ],
+        })
+      );
+    histDb2.close();
+    fs.appendFileSync(
+      rolloutPath,
+      JSON.stringify({
+        timestamp: laterIso,
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [
+            {
+              type: 'input_text',
+              text: `<send_user_message_question_reply>\n${JSON.stringify([
+                {
+                  answer: 'Allow briefly',
+                  question: 'Can I focus the browser briefly?',
+                  questionItemId: JSON.stringify(['request_user_input_async', 'call_async_evicted', 0]),
+                },
+              ])}\n</send_user_message_question_reply>`,
+            },
+          ],
+        },
+      }) + '\n'
+    );
+    const { sessions: sAfter } = svc.refreshFast();
+    const resSess = sAfter.find((x) => x.externalId === tid);
+    expect(resSess?.status).toBe('running');
+    expect(resSess?.sourceMeta.pendingQuestionId).toBeNull();
+
+    // Completed turn ending in a direct question -> waiting_input
+    expect(
+      classifyCodexSessionStatus({
+        ageMin: 10,
+        stalledMin: 15,
+        turnStatus: 'completed',
+        turnCompletedMs: nowMs - 600_000,
+        rolloutMtimeMs: nowMs - 600_000,
+        rolloutTurnOpen: false,
+        isLocked: false,
+        hasLiveTaskChild: false,
+        lastReplyRaw: '需要我立即发布到生产环境吗？',
+      })
+    ).toBe('waiting_input');
+
     appDb.close();
   });
 });

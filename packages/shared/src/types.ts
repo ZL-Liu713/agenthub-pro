@@ -305,6 +305,8 @@ export interface InboxActionItem {
   runId?: string;
   resumeCommand?: string | null;
   openApp?: 'Terminal' | 'Orca' | 'Feishu' | 'Finder' | null;
+  pendingQuestionCount?: number;
+  concurrentRunning?: boolean;
   acked: boolean;
 }
 

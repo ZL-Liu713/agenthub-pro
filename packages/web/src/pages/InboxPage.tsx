@@ -625,6 +625,19 @@ export function InboxPage({
                         {item.kind === 'task_human' && <Badge value={item.priority} />}
                         {item.kind === 'l2_approval' && <Badge value="L2" label="L2 审批" />}
                         {item.kind === 'session_stalled' && <Badge value="stalled" label="停滞" />}
+                        {item.kind === 'session_waiting' &&
+                          item.pendingQuestionCount &&
+                          item.pendingQuestionCount > 0 && (
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-300 ring-1 ring-inset ring-amber-400/35">
+                              ? {item.pendingQuestionCount} 待答
+                            </span>
+                          )}
+                        {item.kind === 'session_waiting' && item.concurrentRunning && (
+                          <span className="inline-flex items-center gap-1 rounded bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-cyan-300 ring-1 ring-inset ring-cyan-400/35">
+                            <span className="h-1.5 w-1.5 rounded-full bg-cyan-400 animate-pulse" />
+                            后台并行中
+                          </span>
+                        )}
                         <span className="truncate text-sm font-semibold text-slate-100 hover:text-cyan-200">
                           {item.title}
                         </span>
