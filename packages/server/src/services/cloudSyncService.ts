@@ -287,7 +287,16 @@ export class CloudSyncService {
             return { id: cmd.id, status: 'failed', resultMessage: 'InboxDigestService 未初始化' };
           }
           const date = typeof cmd.payload.date === 'string' ? cmd.payload.date : undefined;
-          const res = await this.deps.inboxDigest.pushDailyDigestToFeishu({ date, force: true });
+          const customMarkdown =
+            typeof cmd.payload.customMarkdown === 'string' ? cmd.payload.customMarkdown : undefined;
+          const customTitle =
+            typeof cmd.payload.customTitle === 'string' ? cmd.payload.customTitle : undefined;
+          const res = await this.deps.inboxDigest.pushDailyDigestToFeishu({
+            date,
+            force: true,
+            customMarkdown,
+            customTitle,
+          });
           return {
             id: cmd.id,
             status: res.ok ? 'executed' : 'failed',

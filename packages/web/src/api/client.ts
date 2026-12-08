@@ -118,12 +118,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(options ?? {}),
     }),
-  pushDigest: (date?: string) =>
+  pushDigest: (
+    date?: string,
+    options?: { customMarkdown?: string; customTitle?: string }
+  ) =>
     request<{ ok: boolean; skipped?: boolean; reason?: string; report: DailyDigestReport }>(
       '/api/digest/push',
       {
         method: 'POST',
-        body: JSON.stringify({ date, force: true }),
+        body: JSON.stringify({
+          date,
+          force: true,
+          ...(options?.customMarkdown ? { customMarkdown: options.customMarkdown } : {}),
+          ...(options?.customTitle ? { customTitle: options.customTitle } : {}),
+        }),
       }
     ),
   getRuntimes: (refresh = false) =>

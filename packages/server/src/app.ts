@@ -249,8 +249,16 @@ export async function buildApp(options: {
   });
 
   app.post('/api/digest/push', async (req) => {
-    const body = (req.body as { date?: string; force?: boolean } | undefined) ?? {};
-    return inboxDigest.pushDailyDigestToFeishu({ date: body.date, force: body.force !== false });
+    const body =
+      (req.body as
+        | { date?: string; force?: boolean; customMarkdown?: string; customTitle?: string }
+        | undefined) ?? {};
+    return inboxDigest.pushDailyDigestToFeishu({
+      date: body.date,
+      force: body.force !== false,
+      customMarkdown: body.customMarkdown,
+      customTitle: body.customTitle,
+    });
   });
 
   // Historical productivity & usage analytics (local + remote read-only backfill persisted in SQLite)

@@ -18,7 +18,11 @@ import { WatchdogService, isL3Forbidden } from '../src/services/watchdogService.
 import { RadarService } from '../src/services/radarService.js';
 import { UsageService } from '../src/services/usageService.js';
 import { TaskRunnerService } from '../src/services/taskRunnerService.js';
-import { InboxDigestService } from '../src/services/inboxDigestService.js';
+import {
+  InboxDigestService,
+  classifyDigestSessionSignal,
+  cleanDigestUnresolvedText,
+} from '../src/services/inboxDigestService.js';
 import {
   isReplyAskingForInput,
   isActiveAgyTaskChild,
@@ -776,6 +780,75 @@ describe('Plan A: log error filtering, question detection, silent watchdog basel
     expect(firstPush).toBe(true);
     const secondPush = await inboxDigest.maybeRunScheduledDigest(new Date(`${todayKey}T21:00:00+08:00`));
     expect(secondPush).toBe(false);
+
+    // 5. Digest noise filtering, unresolved URL/dup cleanup, per-day token attribution & custom push
+    const sigUuid = classifyDigestSessionSignal({
+      title: '12345678-1234-4123-8123-1234567890ab',
+      conclusion: '正在调用 read_file, read_file',
+      status: 'running',
+      turnsToday: 0,
+    });
+    expect(sigUuid.lowSignal).toBe(true);
+
+    const sigProg = classifyDigestSessionSignal({
+      title: '本轮是程序发起的请求-应答：完整回复会原样回传给调用方，不显示在任何聊天里。',
+      conclusion: 'All tests are done.',
+      status: 'completed',
+      projectName: 'demo-cli',
+      turnsToday: 1,
+    });
+    expect(sigProg.lowSignal).toBe(true);
+    expect(sigProg.cleanTitle).toContain('demo-cli');
+
+    const sigSleep = classifyDigestSessionSignal({
+      title: 'LongJob',
+      conclusion: '等待自动唤醒。',
+      status: 'completed',
+      turnsToday: 0,
+    });
+    expect(sigSleep.lowSignal).toBe(true);
+
+    const sigReal = classifyDigestSessionSignal({
+      title: 'Ship API refactor',
+      conclusion: 'Completed migration and all 25 unit tests pass.',
+      status: 'completed',
+      turnsToday: 3,
+    });
+    expect(sigReal.lowSignal).toBe(false);
+
+    const cleanedUnres = cleanDigestUnresolvedText(
+      '当前网页看板需要补充数据来源，参考文档：[https://example.com/doc/123',
+      '来自 Codex Goal (blocked) | Thread aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee 当前网页看板需要补充数据来源，参考文档：[https://example.com/doc/123'
+    );
+    expect(cleanedUnres.title).not.toContain('https://');
+    expect(cleanedUnres.sourceTag).toBe('Codex Goal');
+    expect(cleanedUnres.reason).toBe('');
+
+    appDb.db
+      .prepare(
+        `INSERT INTO history_session_days (date, host_id, host_label, runtime, session_id, title, workspace_path, model, is_new, is_final_day, turns_completed, turns_failed, tokens_total, estimated_cost_usd, duration_ms, sample_prompt, last_conclusion, last_activity_at, updated_at)
+         VALUES (?, 'local', 'Mac 本机', 'agy', 's1', '重构监控平台', ?, 'gemini-4', 1, 1, 5, 0, 12500000, 3.2, 180000, '重构', '已完成验证并同步云端', ?, ?)`
+      )
+      .run(todayKey, tmpHome, nowIso, nowIso);
+    const digest = await inboxDigest.getDailyDigest(todayKey);
+    expect(digest.metrics.completedTurnsToday).toBe(5);
+    expect(digest.topTokenSessions[0]?.scope).toBe('today');
+    expect(digest.topTokenSessions[0]?.tokens).toBeLessThanOrEqual(digest.metrics.todayTokens);
+    expect((digest.workstreams ?? []).length).toBeGreaterThanOrEqual(1);
+
+    const customSpy = vi.spyOn(notifier, 'notify');
+    await inboxDigest.pushDailyDigestToFeishu({
+      date: todayKey,
+      force: true,
+      customTitle: '周报素材摘录',
+      customMarkdown: '- **Demo**: custom curated standup line',
+    });
+    expect(customSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        title: '周报素材摘录',
+        body: '- **Demo**: custom curated standup line',
+      })
+    );
 
     appDb.close();
   });

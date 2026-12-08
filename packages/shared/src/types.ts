@@ -449,8 +449,18 @@ export interface DailyDigestRepoCommit {
   repoPath: string;
   branch: string;
   commitsToday: number;
-  latestCommits: Array<{ hash: string; subject: string; time: string }>;
+  insertionsToday?: number;
+  deletionsToday?: number;
+  filesChangedToday?: number;
+  latestCommits: Array<{
+    hash: string;
+    subject: string;
+    time: string;
+    insertions?: number;
+    deletions?: number;
+  }>;
   dirtyFiles: number;
+  dirtyPreview?: string[];
 }
 
 export interface DailyDigestSessionItem {
@@ -461,9 +471,74 @@ export interface DailyDigestSessionItem {
   title: string;
   status: SessionStatus;
   conclusion: string;
+  samplePrompt?: string | null;
+  projectName?: string | null;
   workspacePath: string | null;
+  model?: string | null;
   tokensUsed: number;
+  tokensScope?: 'today' | 'lifetime';
+  turnsToday?: number;
+  durationMs?: number;
+  isNew?: boolean;
+  isFinalDay?: boolean;
+  resumeCommand?: string | null;
+  lowSignal?: boolean;
+  noiseReason?: string | null;
   lastActivityAt: string;
+}
+
+export interface DailyDigestUnresolvedItem {
+  id?: string;
+  kind: string;
+  title: string;
+  reason: string;
+  runtime: string;
+  sourceTag?: string;
+  priority?: TaskPriority;
+  taskId?: string;
+  sessionId?: string;
+  hostLabel?: string;
+  projectName?: string | null;
+  ageDays?: number;
+  isHistoricalBacklog?: boolean;
+  resumeCommand?: string | null;
+}
+
+export interface DailyDigestWorkstream {
+  id: string;
+  name: string;
+  status: 'shipped' | 'blocked' | 'in_progress' | 'review';
+  hosts: string[];
+  runtimes: string[];
+  commitsCount: number;
+  insertions: number;
+  deletions: number;
+  dirtyFiles: number;
+  turnsCount: number;
+  tokensToday: number;
+  sessionCount: number;
+  completedSessionCount: number;
+  unresolvedCount: number;
+  lastActivityAt: string;
+  repoNames: string[];
+  sessionIds: string[];
+  unresolvedIndices: number[];
+}
+
+export interface DailyDigestComparison {
+  prevDate: string | null;
+  prevTurns: number;
+  prevSessions: number;
+  prevCommits: number;
+  prevTokens: number;
+  avg7dTurns: number;
+  avg7dSessions: number;
+  avg7dCommits: number;
+  avg7dTokens: number;
+  avg7dDays: number;
+  currentStreakDays: number;
+  longestStreakDays: number;
+  paceLabel: string;
 }
 
 export interface DailyDigestReport {
@@ -475,9 +550,18 @@ export interface DailyDigestReport {
     activeSessionsToday: number;
     completedSessionsToday: number;
     commitsToday: number;
+    insertionsToday?: number;
+    deletionsToday?: number;
+    dirtyReposCount?: number;
     reposTouched: number;
     tasksDoneToday: number;
+    completedTurnsToday?: number;
+    failedTurnsToday?: number;
+    activeDurationMsToday?: number;
+    filteredNoiseCount?: number;
     pendingHumanCount: number;
+    todayBlockersCount?: number;
+    backlogBlockersCount?: number;
     servicesDownCount: number;
     realHealsToday: number;
     todayTokens: number;
@@ -488,21 +572,32 @@ export interface DailyDigestReport {
     runtime: RuntimeKind;
     sessions: number;
     completed: number;
+    turns?: number;
     tokens: number;
   }>;
+  byHost?: Array<{
+    hostId: string;
+    hostLabel: string;
+    sessions: number;
+    turns: number;
+    tokens: number;
+  }>;
+  hourlyTurns?: number[];
+  comparison?: DailyDigestComparison;
+  workstreams?: DailyDigestWorkstream[];
   repoActivity: DailyDigestRepoCommit[];
   highlights: DailyDigestSessionItem[];
-  unresolved: Array<{
-    kind: string;
-    title: string;
-    reason: string;
-    runtime: string;
-  }>;
+  lowSignalHighlights?: DailyDigestSessionItem[];
+  unresolved: DailyDigestUnresolvedItem[];
   topTokenSessions: Array<{
     id: string;
     runtime: string;
+    hostLabel?: string;
     title: string;
     tokens: number;
+    turns?: number;
+    sharePercent?: number;
+    scope?: 'today' | 'lifetime';
     model: string;
   }>;
   markdownBody: string;
