@@ -385,26 +385,30 @@ export class InboxDigestService {
       return rootCached.data;
     }
 
-    const [branchRes, logRes, statusRes] = await Promise.all([
+    const [branchRes, emailRes, statusRes] = await Promise.all([
       runExecFile('git', ['-C', repoRoot, 'rev-parse', '--abbrev-ref', 'HEAD'], { timeoutMs: 2500 }),
-      runExecFile(
-        'git',
-        [
-          '-C',
-          repoRoot,
-          'log',
-          `--since=${dateKey} 00:00:00`,
-          `--until=${dateKey} 23:59:59`,
-          '--pretty=format:__CM__\t%h\t%s\t%ad',
-          '--date=format:%H:%M',
-          '--shortstat',
-          '-n',
-          '40',
-        ],
-        { timeoutMs: 3000 }
-      ),
+      runExecFile('git', ['-C', repoRoot, 'config', 'user.email'], { timeoutMs: 1200 }),
       runExecFile('git', ['-C', repoRoot, 'status', '--porcelain'], { timeoutMs: 2500 }),
     ]);
+
+    const authorEmail = emailRes.ok ? emailRes.stdout.trim() : '';
+    const logArgs = [
+      '-C',
+      repoRoot,
+      'log',
+      `--since=${dateKey} 00:00:00`,
+      `--until=${dateKey} 23:59:59`,
+      '--no-merges',
+      '--pretty=format:__CM__\t%h\t%s\t%ad',
+      '--date=format:%H:%M',
+      '--shortstat',
+      '-n',
+      '40',
+    ];
+    if (authorEmail) {
+      logArgs.push('--fixed-strings', `--author=${authorEmail}`);
+    }
+    const logRes = await runExecFile('git', logArgs, { timeoutMs: 3000 });
 
     const commits: DailyDigestRepoCommit['latestCommits'] = [];
     let insertionsToday = 0;
