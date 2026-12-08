@@ -117,6 +117,8 @@ export async function buildApp(options: {
     taskRunner,
     topologyService,
     inboxDigest,
+    historyService,
+    remoteHosts,
   });
   cloudSyncRef = cloudSync;
 

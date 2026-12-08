@@ -14,6 +14,8 @@ import type { UsageService } from './usageService.js';
 import type { TaskRunnerService } from './taskRunnerService.js';
 import type { TopologyService } from './topologyService.js';
 import type { InboxDigestService } from './inboxDigestService.js';
+import type { HistoryService } from './historyService.js';
+import type { RemoteHostService } from './remoteHostService.js';
 
 export interface CloudSyncConfig {
   enabled: boolean;
@@ -74,6 +76,9 @@ export class CloudSyncService {
   private lastError: string | null = null;
   private totalSyncCount = 0;
   private syncing = false;
+  private lastHistoryPushMs = 0;
+  private lastHistoryRowCount = -1;
+  private forceHistoryPush = false;
 
   constructor(
     private readonly deps: {
@@ -89,6 +94,8 @@ export class CloudSyncService {
       taskRunner: TaskRunnerService;
       topologyService: TopologyService;
       inboxDigest?: InboxDigestService;
+      historyService?: HistoryService;
+      remoteHosts?: RemoteHostService;
     },
     private readonly options: {
       configPath?: string;
@@ -318,6 +325,48 @@ export class CloudSyncService {
             resultMessage: act.resultMessage ?? act.status,
           };
         }
+        case 'sync_history': {
+          if (!this.deps.historyService) {
+            return { id: cmd.id, status: 'failed', resultMessage: 'HistoryService 未初始化' };
+          }
+          const full = Boolean(cmd.payload.full);
+          const hs = await this.deps.historyService.syncAll({
+            full,
+            includeRemote: cmd.payload.includeRemote !== false,
+            includeGit: cmd.payload.includeGit !== false,
+          });
+          this.forceHistoryPush = true;
+          const errCount = Object.keys(hs.remoteErrors).length;
+          return {
+            id: cmd.id,
+            status: 'executed',
+            resultMessage: `${full ? '全量' : '增量'}历史同步完成：${hs.totalRows} 条会话日${errCount > 0 ? ` (${errCount} 台远端待重试)` : ''}`,
+          };
+        }
+        case 'probe_remote_hosts': {
+          if (!this.deps.remoteHosts) {
+            return { id: cmd.id, status: 'failed', resultMessage: 'RemoteHostService 未初始化' };
+          }
+          const hostId = typeof cmd.payload.hostId === 'string' ? cmd.payload.hostId.trim() : '';
+          if (hostId) {
+            const snap = await this.deps.remoteHosts.probeHost(hostId, { force: true });
+            if (!snap) {
+              return { id: cmd.id, status: 'failed', resultMessage: `远端设备不存在: ${hostId}` };
+            }
+            return {
+              id: cmd.id,
+              status: snap.status === 'offline' ? 'failed' : 'executed',
+              resultMessage: `${snap.config.label}: ${snap.status}${snap.channelUsed ? ` (${snap.channelUsed})` : ''}${snap.lastError ? ` | ${snap.lastError}` : ''}`,
+            };
+          }
+          const snaps = await this.deps.remoteHosts.probeDueHosts({ force: true });
+          const online = snaps.filter((s) => s.status === 'online').length;
+          return {
+            id: cmd.id,
+            status: 'executed',
+            resultMessage: `已完成远端探测：${online}/${snaps.length} 在线`,
+          };
+        }
         default:
           return {
             id: cmd.id,
@@ -419,6 +468,58 @@ export class CloudSyncService {
         return pill ? { ...rt, activeSessions: pill.runningSessions } : rt;
       });
 
+      const remoteHostSnapshots = this.deps.remoteHosts
+        ? this.deps.remoteHosts.listSnapshots().map((s) => ({
+            id: s.config.id,
+            label: s.config.label,
+            mode: s.config.mode,
+            enabled: s.config.enabled,
+            watchGpu: s.config.watchGpu,
+            pollIntervalSec: s.config.pollIntervalSec,
+            status: s.status,
+            channelUsed: s.channelUsed,
+            latencyMs: s.latencyMs,
+            hostname: s.hostname,
+            os: s.os,
+            arch: s.arch,
+            uptimeSec: s.uptimeSec,
+            cpuCores: s.cpuCores,
+            load1m: s.load1m,
+            load5m: s.load5m,
+            load15m: s.load15m,
+            memTotalMb: s.memTotalMb,
+            memUsedMb: s.memUsedMb,
+            memUsagePercent: s.memUsagePercent,
+            gpus: s.gpus,
+            computeProcesses: s.computeProcesses.slice(0, 6),
+            runtimes: s.runtimes,
+            sessionsTotal: s.sessionsTotal,
+            runningSessions: s.runningSessions,
+            waitingSessions: s.waitingSessions,
+            consecutiveFailures: s.consecutiveFailures,
+            lastError: s.lastError,
+            lastCheckedAt: s.lastCheckedAt,
+            lastOnlineAt: s.lastOnlineAt,
+          }))
+        : undefined;
+
+      // Push compact history bundle on first sync, when row count changes, when forced, or every 5 min
+      let historySnapshot: ReturnType<HistoryService['buildCloudSnapshot']> | undefined;
+      let pushedHistoryRows = this.lastHistoryRowCount;
+      if (this.deps.historyService) {
+        const hs = this.deps.historyService.getSyncStatus();
+        const nowMs = Date.now();
+        const due =
+          this.forceHistoryPush ||
+          this.lastHistoryPushMs === 0 ||
+          hs.totalRows !== this.lastHistoryRowCount ||
+          nowMs - this.lastHistoryPushMs >= 5 * 60_000;
+        if (due && hs.totalRows > 0) {
+          historySnapshot = this.deps.historyService.buildCloudSnapshot(21);
+          pushedHistoryRows = hs.totalRows;
+        }
+      }
+
       const pushBody = {
         agentHost: cfg.agentHost ?? 'mac-primary',
         meta: {
@@ -450,6 +551,8 @@ export class CloudSyncService {
         topology: this.deps.topologyService.getSnapshot(),
         inbox: inboxSnapshot,
         digest: digestSnapshot,
+        ...(historySnapshot ? { history: historySnapshot } : {}),
+        ...(remoteHostSnapshots !== undefined ? { remoteHosts: remoteHostSnapshots } : {}),
         tasks: localTasks,
         commandAcks,
       };
@@ -458,12 +561,18 @@ export class CloudSyncService {
         method: 'POST',
         headers: this.buildHeaders(cfg.apiKey, true),
         body: JSON.stringify(pushBody),
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(20_000),
       });
 
       if (!pushResp.ok) {
         const text = (await pushResp.text()).slice(0, 220);
         throw new Error(`PUSH HTTP ${pushResp.status}: ${text}`);
+      }
+
+      if (historySnapshot) {
+        this.lastHistoryPushMs = Date.now();
+        this.lastHistoryRowCount = pushedHistoryRows;
+        this.forceHistoryPush = false;
       }
 
       this.lastSyncAt = new Date().toISOString();

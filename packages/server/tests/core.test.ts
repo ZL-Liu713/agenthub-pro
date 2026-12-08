@@ -1628,6 +1628,14 @@ describe('HistoryService multi-day turn splitting, dedup & streak analytics', ()
     expect(d1.tasksDoneList).toHaveLength(1);
     expect(d1.ackedCount).toBe(1);
 
+    // Ensure compact cloud snapshot bundles overview + bounded recent active day details
+    const cloudSnap = svc.buildCloudSnapshot(1);
+    expect(cloudSnap.overview.range).toBe('all');
+    expect(cloudSnap.overview.summary.distinctSessions).toBe(4);
+    expect(Object.keys(cloudSnap.recentDays)).toEqual([day1]);
+    expect(cloudSnap.recentDays[day1].sessions.length).toBeLessThanOrEqual(15);
+    expect(cloudSnap.recentDays[day1].sessions.every((s) => s.title.length <= 100)).toBe(true);
+
     // Ensure remote python script builder injects numeric SINCE_TS cleanly
     const pyScript = buildRemoteHistoryScript(1234567);
     expect(pyScript.startsWith('SINCE_TS = 1234567\n')).toBe(true);

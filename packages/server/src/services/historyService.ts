@@ -2601,4 +2601,39 @@ export class HistoryService {
       ackedCount,
     };
   }
+
+  /**
+   * Build a compact, payload-friendly snapshot for outbound cloud-console sync:
+   * full all-time overview (client-sliceable across 7d/30d/90d/180d/all) plus
+   * trimmed single-day drill-downs for the most recent active days.
+   */
+  buildCloudSnapshot(maxRecentDays = 21): {
+    overview: HistoryOverviewResponse;
+    recentDays: Record<string, HistoryDayDetailResponse>;
+  } {
+    const overview = this.getOverview({ range: 'all' });
+    const recentActiveDates = [...overview.dailySeries]
+      .filter((d) => d.activeSessions > 0 || d.completedTurns > 0 || d.gitCommits > 0)
+      .slice(-maxRecentDays)
+      .map((d) => d.date);
+
+    const recentDays: Record<string, HistoryDayDetailResponse> = {};
+    for (const date of recentActiveDates) {
+      const detail = this.getDayDetail(date);
+      recentDays[date] = {
+        ...detail,
+        sessions: detail.sessions.slice(0, 15).map((s) => ({
+          ...s,
+          title: s.title.slice(0, 100),
+          samplePrompt: s.samplePrompt ? s.samplePrompt.slice(0, 120) : null,
+          lastConclusion: s.lastConclusion ? s.lastConclusion.slice(0, 150) : null,
+        })),
+        commits: detail.commits.slice(0, 15).map((c) => ({
+          ...c,
+          subject: c.subject.slice(0, 120),
+        })),
+      };
+    }
+    return { overview, recentDays };
+  }
 }
