@@ -850,6 +850,44 @@ describe('Plan A: log error filtering, question detection, silent watchdog basel
       })
     );
 
+    // 6. Metric parity: ignore dormant idle botmux wrappers, dedup same-title botmux vs claude,
+    //    unify todayTokens with remote history_session_days, and exclude acked tasks from unresolved
+    appDb.db
+      .prepare(
+        `INSERT INTO sessions (id, runtime, external_id, title, preview, workspace_path, status, model, git_branch, step_count, tokens_used, last_activity_at, last_user_input_at, linked_task_id, source_meta_json, updated_at)
+         VALUES
+           ('remote:gpu1:claude:c1', 'claude', 'c1', 'Review model schema changes for v2 rollout', 'Done auditing.', ?, 'completed', 'claude-sonnet', NULL, 4, 1000, ?, NULL, NULL, '{"hostId":"gpu1","hostLabel":"gpu1","lastReply":"Done auditing."}', ?),
+           ('remote:gpu1:botmux:b1', 'botmux', 'b1', 'Review model schema changes…', '[online] tmux: bmx-1 | uptime 3d', ?, 'idle', 'botmux', NULL, 1, 0, ?, NULL, NULL, '{"hostId":"gpu1","hostLabel":"gpu1"}', ?),
+           ('remote:gpu1:botmux:b2', 'botmux', 'b2', '[headless] dormant wrapper task', '[online] headless | uptime 2d', ?, 'idle', 'botmux', NULL, 1, 0, ?, NULL, NULL, '{"hostId":"gpu1","hostLabel":"gpu1"}', ?)`
+      )
+      .run(tmpHome, nowIso, nowIso, tmpHome, nowIso, nowIso, tmpHome, nowIso, nowIso);
+    appDb.db
+      .prepare(
+        `INSERT INTO history_session_days (date, host_id, host_label, runtime, session_id, title, workspace_path, model, is_new, is_final_day, turns_completed, turns_failed, tokens_total, estimated_cost_usd, duration_ms, sample_prompt, last_conclusion, last_activity_at, updated_at)
+         VALUES (?, 'gpu1', 'gpu1', 'claude', 'c1', 'Review model schema changes for v2 rollout', ?, 'claude-sonnet', 1, 1, 2, 0, 50000000, 12.0, 60000, 'audit', 'Done auditing.', ?, ?)`
+      )
+      .run(todayKey, tmpHome, nowIso, nowIso);
+    appDb.db
+      .prepare(
+        `INSERT INTO tasks (id, title, description, status, priority, category, sla_timeout_min, escalation_policy, last_progress_at, created_at, updated_at)
+         VALUES ('t_acked', 'Old backlog task', 'desc', 'NeedsHuman', 'P2', 'dev', 60, 'human_only', ?, ?, ?)`
+      )
+      .run(nowIso, nowIso, nowIso);
+    inboxDigest.ackItem(`task:t_acked:${nowIso}`, 'ack');
+
+    const unifiedInbox = await inboxDigest.getInboxSnapshot();
+    const unifiedDigest = await inboxDigest.getDailyDigest(todayKey);
+    expect(unifiedInbox.kpis.todayTokens).toBe(unifiedDigest.metrics.todayTokens);
+    expect(unifiedInbox.kpis.todayTokens).toBeGreaterThanOrEqual(62_500_000);
+    expect(unifiedDigest.metrics.activeSessionsToday).toBe(
+      unifiedDigest.byRuntime.reduce((sum, r) => sum + r.sessions, 0)
+    );
+    // Dormant idle botmux wrapper b2 and duplicate botmux b1 must NOT be counted
+    expect(unifiedDigest.metrics.activeSessionsToday).toBe(2); // agy:s1 + claude:c1
+    expect(unifiedDigest.metrics.pendingHumanCount).toBe(0);
+    expect(unifiedDigest.metrics.ackedBlockersCount).toBe(1);
+    expect(unifiedInbox.kpis.waitingForYou).toBe(0);
+
     appDb.close();
   });
 

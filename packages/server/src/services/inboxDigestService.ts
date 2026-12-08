@@ -294,17 +294,56 @@ export class InboxDigestService {
     return { acked: delivered.length };
   }
 
+  private normalizeSessionTitlePrefix(raw: string): string {
+    return (raw || '')
+      .replace(/^\[(?:headless|botmux[^\]]*)\]\s*/i, '')
+      .replace(/(?:…|\.{3,})\s*$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
+
+  private getHistoryDayTokenSum(dateKey: string): number {
+    try {
+      const row = this.deps.db.db
+        .prepare(
+          'SELECT COALESCE(SUM(tokens_total), 0) AS t FROM history_session_days WHERE date = ?'
+        )
+        .get(dateKey) as { t?: number } | undefined;
+      return Number(row?.t ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
   private deduplicateSessions(sessions: AgentSession[]): AgentSession[] {
-    const cliIdsByHost = new Set(
-      sessions
-        .filter((s) => s.runtime === 'agy' || s.runtime === 'claude' || s.runtime === 'codex')
-        .map((s) => `${s.hostId ?? 'local'}::${s.externalId}`)
-    );
+    const cliIdsByHost = new Set<string>();
+    const cliTitlesByHost = new Map<string, string[]>();
+    for (const s of sessions) {
+      if (s.runtime === 'agy' || s.runtime === 'claude' || s.runtime === 'codex') {
+        const h = s.hostId ?? 'local';
+        cliIdsByHost.add(`${h}::${s.externalId}`);
+        const norm = this.normalizeSessionTitlePrefix(s.title);
+        if (norm.length >= 10) {
+          const arr = cliTitlesByHost.get(h) ?? [];
+          arr.push(norm);
+          cliTitlesByHost.set(h, arr);
+        }
+      }
+    }
     return sessions.filter((s) => {
       if (s.runtime === 'botmux') {
+        const h = s.hostId ?? 'local';
         const cliId = s.sourceMeta.cliSessionId;
-        if (typeof cliId === 'string' && cliIdsByHost.has(`${s.hostId ?? 'local'}::${cliId}`)) {
+        if (typeof cliId === 'string' && cliIdsByHost.has(`${h}::${cliId}`)) {
           return false;
+        }
+        const bNorm = this.normalizeSessionTitlePrefix(s.title);
+        if (bNorm.length >= 10) {
+          const hostTitles = cliTitlesByHost.get(h) ?? [];
+          if (hostTitles.some((t) => t.startsWith(bNorm) || bNorm.startsWith(t))) {
+            return false;
+          }
         }
       }
       return true;
@@ -360,7 +399,7 @@ export class InboxDigestService {
           '--date=format:%H:%M',
           '--shortstat',
           '-n',
-          '15',
+          '40',
         ],
         { timeoutMs: 3000 }
       ),
@@ -434,6 +473,54 @@ export class InboxDigestService {
     const candidates = new Set<string>();
     const nowMs = Date.now();
 
+    // 1. Always include repos that already have recorded history commits on dateKey
+    try {
+      const histRepoRows = this.deps.db.db
+        .prepare('SELECT DISTINCT repo_path FROM history_git_commits WHERE date = ?')
+        .all(dateKey) as unknown as Array<{ repo_path?: string | null }>;
+      for (const r of histRepoRows) {
+        if (typeof r.repo_path === 'string' && r.repo_path.trim() && fs.existsSync(r.repo_path)) {
+          candidates.add(r.repo_path);
+        }
+      }
+    } catch {
+      // table may not exist in minimal unit-test DBs
+    }
+
+    // 2. Include all Git repos directly under ~/projects sorted by newest activity (no 12-repo alphabetical truncation)
+    const projectsDir = path.join(this.homeDir, 'projects');
+    if (fs.existsSync(projectsDir)) {
+      try {
+        const projRepos: Array<{ full: string; mtimeMs: number }> = [];
+        for (const entry of fs.readdirSync(projectsDir, { withFileTypes: true })) {
+          if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+          const full = path.join(projectsDir, entry.name);
+          const gitDir = path.join(full, '.git');
+          if (!fs.existsSync(gitDir)) continue;
+          let mtimeMs = 0;
+          try {
+            const stGit = fs.statSync(gitDir);
+            const stDir = fs.statSync(full);
+            mtimeMs = Math.max(stGit.mtimeMs, stDir.mtimeMs);
+            const idxPath = path.join(gitDir, 'index');
+            if (fs.existsSync(idxPath)) {
+              mtimeMs = Math.max(mtimeMs, fs.statSync(idxPath).mtimeMs);
+            }
+          } catch {
+            // ignore
+          }
+          projRepos.push({ full, mtimeMs });
+        }
+        projRepos.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        for (const pr of projRepos.slice(0, 24)) {
+          candidates.add(pr.full);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // 3. Include active local session workspaces
     for (const s of sessions) {
       if (!s.workspacePath) continue;
       if (s.hostId && s.hostId !== 'local') continue;
@@ -441,37 +528,13 @@ export class InboxDigestService {
       if (ageH <= 36 || s.status === 'running' || s.status === 'waiting_input') {
         candidates.add(s.workspacePath);
       }
-      if (candidates.size >= 8) break;
-    }
-
-    // Also inspect recently touched repos under ~/projects
-    const projectsDir = path.join(this.homeDir, 'projects');
-    if (fs.existsSync(projectsDir)) {
-      try {
-        for (const entry of fs.readdirSync(projectsDir, { withFileTypes: true })) {
-          if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-          const full = path.join(projectsDir, entry.name);
-          if (!fs.existsSync(path.join(full, '.git'))) continue;
-          try {
-            const st = fs.statSync(path.join(full, '.git'));
-            const stDir = fs.statSync(full);
-            if (Math.max(st.mtimeMs, stDir.mtimeMs) >= nowMs - 48 * 3600_000) {
-              candidates.add(full);
-            }
-          } catch {
-            // ignore
-          }
-          if (candidates.size >= 12) break;
-        }
-      } catch {
-        // ignore
-      }
+      if (candidates.size >= 32) break;
     }
 
     const byRoot = new Map<string, DailyDigestRepoCommit>();
     const results = await Promise.all(
       Array.from(candidates)
-        .slice(0, 12)
+        .slice(0, 32)
         .map((p) => this.resolveAndScanRepo(p, dateKey))
     );
     for (const r of results) {
@@ -1064,6 +1127,7 @@ export class InboxDigestService {
     const commitsToday = Array.from(repos.values()).reduce((sum, r) => sum + r.commitsToday, 0);
     const runningNow = Array.from(runningCountByRuntime.values()).reduce((sum, c) => sum + c, 0);
     const alertsTotal = activeItems.filter((i) => i.bucket === 'p0_alert').length;
+    const unifiedTodayTokens = Math.max(usage.todayTokens, this.getHistoryDayTokenSum(todayKey));
 
     return {
       generatedAt: new Date().toISOString(),
@@ -1075,7 +1139,7 @@ export class InboxDigestService {
         servicesDown: runtimes.filter((r) => r.health === 'down').length + remoteServicesDown,
         alertsTotal,
         realHeals7d: this.deps.watchdog.countRealHeals(7),
-        todayTokens: usage.todayTokens,
+        todayTokens: unifiedTodayTokens,
         cacheHitRate30d: usage.cacheHitRate30d,
       },
       runtimes: runtimePills,
@@ -1397,11 +1461,18 @@ export class InboxDigestService {
     };
 
     const seenMergedKeys = new Set<string>();
+    const seenTitlePrefixesByHost = new Map<string, string[]>();
     const allDigestItems: DailyDigestSessionItem[] = [];
     for (const s of daySessions) {
       const hostId = s.hostId ?? 'local';
       const hostLabel = s.hostLabel ?? getLocalHostLabel();
       const hr = histByKey.get(`${hostId}:${s.runtime}:${s.externalId}`) ?? histBySid.get(s.externalId);
+      const hasHistActivity = Boolean(hr && (hr.turns_completed > 0 || hr.tokens_total > 0));
+      // Exclude dormant idle sessions (e.g. long-lived botmux tmux/headless wrappers stamped by probe)
+      // unless history_session_days records real turns or tokens for dateKey.
+      if (s.status === 'idle' && !hasHistActivity) {
+        continue;
+      }
       if (hr) seenMergedKeys.add(`${hr.host_id}:${hr.runtime}:${hr.session_id}`);
       const repo = hostId === 'local' ? this.findRepoForWorkspace(s.workspacePath, repos) : null;
       const projectName = resolveProjectName(s.workspacePath ?? hr?.workspace_path ?? null, repo);
@@ -1416,6 +1487,14 @@ export class InboxDigestService {
         turnsToday: hr?.turns_completed ?? 0,
       });
       const tokensToday = hr ? Number(hr.tokens_total ?? 0) : 0;
+      if (s.runtime !== 'botmux') {
+        const norm = this.normalizeSessionTitlePrefix(s.title);
+        if (norm.length >= 10) {
+          const arr = seenTitlePrefixesByHost.get(hostId) ?? [];
+          arr.push(norm);
+          seenTitlePrefixesByHost.set(hostId, arr);
+        }
+      }
       allDigestItems.push({
         id: s.id,
         runtime: s.runtime,
@@ -1444,6 +1523,14 @@ export class InboxDigestService {
     for (const hr of histRows) {
       const k = `${hr.host_id}:${hr.runtime}:${hr.session_id}`;
       if (seenMergedKeys.has(k)) continue;
+      if (hr.turns_completed === 0 && hr.tokens_total === 0) continue;
+      if (hr.runtime === 'botmux') {
+        const bNorm = this.normalizeSessionTitlePrefix(hr.title || '');
+        const hostTitles = seenTitlePrefixesByHost.get(hr.host_id) ?? [];
+        if (bNorm.length >= 10 && hostTitles.some((t) => t.startsWith(bNorm) || bNorm.startsWith(t))) {
+          continue;
+        }
+      }
       const rt = (['agy', 'codex', 'claude', 'botmux', 'orca', 'cc-connect'].includes(hr.runtime)
         ? hr.runtime
         : 'agy') as RuntimeKind;
@@ -1508,10 +1595,12 @@ export class InboxDigestService {
       .slice(0, 12);
     const highlights = substantive.slice(0, 18);
 
-    const activeSessionsToday = Math.max(daySessions.length, histRows.length);
+    // Single source of truth: activeSessionsToday === sum(byRuntime.sessions) === sum(byHost.sessions)
+    const activeSessionsToday = allDigestItems.length;
     const completedSessionsToday = allDigestItems.filter(
       (s) => s.status === 'completed' || s.status === 'idle'
     ).length;
+    const runningSessionsToday = allDigestItems.filter((s) => s.status === 'running').length;
 
     const histTokensSum = histRows.reduce((s, r) => s + Number(r.tokens_total ?? 0), 0);
     const histCostSum = histRows.reduce((s, r) => s + Number(r.estimated_cost_usd ?? 0), 0);
@@ -1575,10 +1664,17 @@ export class InboxDigestService {
       (t) => t.status === 'Done' && toShanghaiDateKey(t.updatedAt) === dateKey
     ).length;
 
+    const ackSet = this.getAckSet();
+    let ackedBlockersCount = 0;
     const pendingHeals = this.deps.watchdog.listActions(15, 'pending_approval');
     const unresolved: DailyDigestUnresolvedItem[] = [];
     for (const rt of runtimes) {
       if (rt.health === 'down') {
+        const ackKey = `daemon:${rt.id}:${rt.checkedAt.slice(0, 13)}`;
+        if (ackSet.has(ackKey)) {
+          ackedBlockersCount += 1;
+          continue;
+        }
         unresolved.push({
           id: `rt:${rt.id}`,
           kind: '服务离线',
@@ -1605,6 +1701,20 @@ export class InboxDigestService {
     }
     for (const s of daySessions) {
       if (s.status === 'waiting_input' || s.status === 'stalled' || s.status === 'errored') {
+        const pendingQId =
+          typeof s.sourceMeta.pendingQuestionId === 'string' && s.sourceMeta.pendingQuestionId
+            ? s.sourceMeta.pendingQuestionId
+            : null;
+        const ackKey =
+          s.status === 'waiting_input'
+            ? `session_wait:${s.id}:${pendingQId ?? s.lastActivityAt}`
+            : s.status === 'stalled'
+              ? `session_stalled:${s.id}:${s.lastActivityAt}`
+              : `session_err:${s.id}:${s.lastActivityAt}`;
+        if (ackSet.has(ackKey)) {
+          ackedBlockersCount += 1;
+          continue;
+        }
         const cleaned = cleanDigestUnresolvedText(
           s.title,
           String(s.sourceMeta.pendingQuestion || s.sourceMeta.lastReply || s.preview || '')
@@ -1627,6 +1737,11 @@ export class InboxDigestService {
     }
     for (const t of tasks) {
       if (['NeedsHuman', 'Blocked', 'Stalled'].includes(t.status)) {
+        const ackKey = `task:${t.id}:${t.updatedAt}`;
+        if (ackSet.has(ackKey)) {
+          ackedBlockersCount += 1;
+          continue;
+        }
         const refMs = Date.parse(t.updatedAt || t.createdAt);
         const ageDays = Number.isFinite(refMs)
           ? Math.max(0, Math.floor((nowMs - refMs) / 86_400_000))
@@ -1857,11 +1972,23 @@ export class InboxDigestService {
       insertionsToday > 0 || deletionsToday > 0
         ? ` (+${insertionsToday}/-${deletionsToday})`
         : '';
-    const turnsText = completedTurnsToday > 0 ? `、解决 ${completedTurnsToday} 轮需求` : '';
+    const turnsText = completedTurnsToday > 0 ? `，解决 ${completedTurnsToday} 轮需求` : '';
+    const sessionBreakdown =
+      runningSessionsToday > 0
+        ? `${activeSessionsToday} 有效会话：${completedSessionsToday} 已交付 | ${runningSessionsToday} 在跑`
+        : `${activeSessionsToday} 有效会话（${completedSessionsToday} 已交付）`;
+    const blockerText =
+      todayBlockersCount > 0
+        ? `，${todayBlockersCount} 项待拍板${backlogBlockersCount > 0 ? `（另 ${backlogBlockersCount} 项历史积压）` : ''}`
+        : backlogBlockersCount > 0
+          ? `，无新增阻塞（${backlogBlockersCount} 项历史积压）`
+          : ackedBlockersCount > 0
+            ? `，无待拍板项（${ackedBlockersCount} 项已处理）`
+            : '，无阻塞项';
     const headline =
       activeSessionsToday === 0 && commitsToday === 0
         ? `${dateKey} 当日较安静，暂无新增 Agent 会话或代码提交。`
-        : `${isToday ? '今日' : dateKey}推进 ${workstreams.length} 个主题（${activeSessionsToday} 会话${turnsText}）、产出 ${commitsToday} 次 Git 提交${churnText}，当日消耗 ${formatCompactTokens(todayTokens)} tokens${todayBlockersCount > 0 ? `，${todayBlockersCount} 项待拍板` : backlogBlockersCount > 0 ? `，无新增阻塞（${backlogBlockersCount} 项历史积压）` : '，无阻塞项'}。`;
+        : `${isToday ? '今日' : dateKey}推进 ${workstreams.length} 个主题（${sessionBreakdown}${turnsText}）、产出 ${commitsToday} 次 Git 提交${churnText}，当日消耗 ${formatCompactTokens(todayTokens)} tokens${blockerText}。`;
 
     const mdLines: string[] = [headline, ''];
     if (repoActivity.some((r) => r.commitsToday > 0)) {
@@ -1921,6 +2048,7 @@ export class InboxDigestService {
       metrics: {
         activeSessionsToday,
         completedSessionsToday,
+        runningSessionsToday,
         commitsToday,
         insertionsToday,
         deletionsToday,
@@ -1934,6 +2062,7 @@ export class InboxDigestService {
         pendingHumanCount: unresolved.length,
         todayBlockersCount,
         backlogBlockersCount,
+        ackedBlockersCount,
         servicesDownCount,
         realHealsToday,
         todayTokens,
@@ -1985,8 +2114,8 @@ export class InboxDigestService {
       body: bodyText,
       cardFields: [
         {
-          label: '活跃 / 完成会话',
-          value: `${report.metrics.activeSessionsToday} / ${report.metrics.completedSessionsToday}`,
+          label: '有效会话 (交付/在跑)',
+          value: `${report.metrics.activeSessionsToday} (${report.metrics.completedSessionsToday} / ${report.metrics.runningSessionsToday ?? 0})`,
         },
         {
           label: 'Git 提交 / 仓库',

@@ -549,6 +549,7 @@ export interface DailyDigestReport {
   metrics: {
     activeSessionsToday: number;
     completedSessionsToday: number;
+    runningSessionsToday?: number;
     commitsToday: number;
     insertionsToday?: number;
     deletionsToday?: number;
@@ -562,6 +563,7 @@ export interface DailyDigestReport {
     pendingHumanCount: number;
     todayBlockersCount?: number;
     backlogBlockersCount?: number;
+    ackedBlockersCount?: number;
     servicesDownCount: number;
     realHealsToday: number;
     todayTokens: number;

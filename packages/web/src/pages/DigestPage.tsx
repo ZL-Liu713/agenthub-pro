@@ -899,7 +899,10 @@ export function DigestPage({
                 {(m.completedTurnsToday ?? 0) > 0 ? '轮' : '会话'}
               </span>
               <span className="ml-auto font-mono text-[10px] tabular-nums text-slate-400">
-                {m.completedSessionsToday}/{m.activeSessionsToday} 完工
+                {m.completedSessionsToday} 交付
+                {(m.runningSessionsToday ?? 0) > 0
+                  ? ` | ${m.runningSessionsToday} 在跑`
+                  : ` / ${m.activeSessionsToday}`}
               </span>
             </div>
             <div className="mt-2 flex items-center justify-between text-[10px] text-slate-500">
@@ -965,7 +968,10 @@ export function DigestPage({
               <span className="text-[11px] text-slate-400">今日待拍板</span>
             </div>
             <div className="mt-2 flex items-center justify-between text-[10px] text-slate-500">
-              <span>历史积压 {backlogBlockers.length}</span>
+              <span>
+                积压 {backlogBlockers.length}
+                {(m.ackedBlockersCount ?? 0) > 0 ? ` | 已处理 ${m.ackedBlockersCount}` : ''}
+              </span>
               <span>自愈 {m.realHealsToday} | 离线 {m.servicesDownCount}</span>
             </div>
           </div>
