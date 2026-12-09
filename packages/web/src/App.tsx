@@ -35,13 +35,13 @@ const PRIMARY_NAV = [
   { id: 'digest', label: '今日复盘', icon: FileText },
   { id: 'history', label: '历史战绩', icon: CalendarDays },
   { id: 'remote', label: '远端设备', icon: Server },
+  { id: 'skills', label: 'Skills 与工具', icon: Layers },
 ] as const;
 
 const SECONDARY_NAV = [
   { id: 'agents', label: '全部会话', icon: Cpu },
   { id: 'tasks', label: '任务与提醒', icon: CheckSquare },
   { id: 'usage', label: '用量账单', icon: BarChart3 },
-  { id: 'skills', label: 'Skills & MCP', icon: Layers },
   { id: 'radar', label: '每周技术雷达', icon: Radar },
   { id: 'overview', label: '拓扑与轨迹', icon: Activity },
   { id: 'audit', label: '审计与配置', icon: ShieldCheck },

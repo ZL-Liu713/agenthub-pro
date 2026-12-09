@@ -2379,3 +2379,113 @@ describe('Claude JSONL metadata flush & local slash command filtering', () => {
     appDb.close();
   });
 });
+
+describe('Skills & Tools 30d telemetry, archive/restore and plugin toggle', () => {
+  it('counts real AGY/Codex/Claude skill & tool calls, flags polling risk, and safely archives/restores', () => {
+    const tmpHome = makeTempHome();
+    const appDb = createDatabase(':memory:');
+    const nowIso = new Date().toISOString();
+
+    // Create sample skills: 1 active plugin skill, 1 unused plugin skill, 1 protected builtin, 1 protected Orca-managed
+    const activeSkillDir = path.join(tmpHome, '.gemini', 'config', 'plugins', 'demo-pack', 'skills', 'active-skill');
+    const unusedSkillDir = path.join(tmpHome, '.gemini', 'config', 'plugins', 'demo-pack', 'skills', 'stale-skill');
+    const builtinSkillDir = path.join(tmpHome, '.gemini', 'antigravity-cli', 'builtin', 'skills', 'core-guide');
+    const orcaSkillDir = path.join(tmpHome, '.agents', 'skills', 'managed-orch');
+    const orcaDigestDir = path.join(tmpHome, '.agents', '.orca-skill-digests');
+    for (const d of [activeSkillDir, unusedSkillDir, builtinSkillDir, orcaSkillDir, orcaDigestDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    fs.writeFileSync(path.join(activeSkillDir, 'SKILL.md'), '---\nname: active-skill\ndescription: Active demo skill\n---\nBody', 'utf8');
+    fs.writeFileSync(path.join(unusedSkillDir, 'SKILL.md'), '---\nname: stale-skill\ndescription: Unused demo skill\n---\nBody', 'utf8');
+    fs.writeFileSync(path.join(builtinSkillDir, 'SKILL.md'), '---\nname: core-guide\ndescription: Builtin skill\n---\nBody', 'utf8');
+    fs.writeFileSync(path.join(orcaSkillDir, 'SKILL.md'), '---\nname: managed-orch\ndescription: Managed skill\n---\nBody', 'utf8');
+    fs.writeFileSync(path.join(orcaDigestDir, 'managed-orch'), 'sha256', 'utf8');
+
+    // Write AGY transcript with 1 skill read, 1 polling call (schedule), and 1 lazy MCP call
+    const agyLogDir = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain', 'conv-demo-001', '.system_generated', 'logs');
+    fs.mkdirSync(agyLogDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(agyLogDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: nowIso,
+          tool_calls: [
+            { name: 'read_file', args: { Path: path.join(activeSkillDir, 'SKILL.md') } },
+            { name: 'schedule', args: { DurationSeconds: 60 } },
+            { name: 'call_mcp_tool', args: { ServerName: 'demo-mcp', ToolName: 'query_status' } },
+          ],
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    // Write Codex rollout with a system prompt listing stale-skill (MUST NOT count!) + 1 real exec call
+    const codexSessDir = path.join(tmpHome, '.codex', 'sessions', '2026', '12', '09');
+    fs.mkdirSync(codexSessDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(codexSessDir, 'rollout-2026-12-09T10-00-00-demo123456.jsonl'),
+      [
+        JSON.stringify({
+          type: 'session_meta',
+          payload: { instructions: `Available skills: ${path.join(unusedSkillDir, 'SKILL.md')}` },
+        }),
+        JSON.stringify({
+          timestamp: nowIso,
+          type: 'response_item',
+          payload: { type: 'function_call', name: 'exec', arguments: '{"cmd":"ls"}' },
+        }),
+        JSON.stringify({
+          timestamp: nowIso,
+          type: 'response_item',
+          payload: { type: 'function_call', name: 'sleep', arguments: '{"ms":1000}' },
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    const svc = new SkillCatalogService(appDb, tmpHome);
+    const scanned = svc.scanAll();
+    const telemetry = svc.getTelemetry({ force: true });
+
+    const byName = new Map(scanned.skills.map((s) => [s.name, s]));
+    expect(byName.get('active-skill')?.usageCount30d).toBe(1);
+    expect(byName.get('active-skill')?.runtimes30d).toEqual(['agy']);
+    // System prompt mention in Codex must NOT mark stale-skill as used!
+    expect(byName.get('stale-skill')?.usageCount30d).toBe(0);
+    expect(byName.get('stale-skill')?.canArchive).toBe(true);
+    expect(byName.get('core-guide')?.canArchive).toBe(false);
+    expect(byName.get('managed-orch')?.canArchive).toBe(false);
+
+    expect(telemetry.summary.totalToolCalls30d).toBe(5);
+    expect(telemetry.summary.pollingCalls30d).toBe(2); // schedule + sleep
+    expect(telemetry.tools.find((t) => t.name === 'schedule')?.isPollingRisk).toBe(true);
+    expect(telemetry.tools.find((t) => t.name === 'mcp_demo-mcp_query_status')?.mcpServer).toBe('demo-mcp');
+
+    // Protected skills must refuse archive
+    expect(svc.archiveSkill(byName.get('core-guide')!.id).ok).toBe(false);
+    expect(svc.archiveSkill(byName.get('managed-orch')!.id).ok).toBe(false);
+
+    // Batch-archive unused archives ONLY stale-skill and skips protected items
+    const batch = svc.archiveUnusedSkills();
+    expect(batch.archivedCount).toBe(1);
+    expect(batch.archivedNames).toEqual(['stale-skill']);
+    expect(fs.existsSync(unusedSkillDir)).toBe(false);
+
+    // Restore brings stale-skill back cleanly
+    const afterArch = svc.getTelemetry({ force: true });
+    expect(afterArch.archivedSkills).toHaveLength(1);
+    const restored = svc.restoreArchivedSkill(afterArch.archivedSkills[0].id);
+    expect(restored.ok).toBe(true);
+    expect(fs.existsSync(path.join(unusedSkillDir, 'SKILL.md'))).toBe(true);
+
+    // Plugin toggle writes config.json and hides disabled plugin skills
+    const toggledOff = svc.toggleAgyPlugin('demo-pack', false);
+    expect(toggledOff.ok).toBe(true);
+    expect(svc.listSkills().some((s) => s.pluginName === 'demo-pack')).toBe(false);
+    expect(svc.toggleAgyPlugin('demo-pack', true).ok).toBe(true);
+    expect(svc.listSkills().some((s) => s.pluginName === 'demo-pack')).toBe(true);
+
+    appDb.close();
+  });
+});

@@ -376,6 +376,54 @@ export class CloudSyncService {
             resultMessage: `已完成远端探测：${online}/${snaps.length} 在线`,
           };
         }
+        case 'scan_skills': {
+          const scanned = this.deps.skillService.scanAll();
+          const telemetry = this.deps.skillService.getTelemetry({ force: true });
+          return {
+            id: cmd.id,
+            status: 'executed',
+            resultMessage: `已重扫 Skills (${scanned.skills.length}) 与 30d 工具调用 (${telemetry.summary.totalToolCalls30d})`,
+          };
+        }
+        case 'archive_skill': {
+          const skillId = String(cmd.payload.skillId ?? '');
+          const res = this.deps.skillService.archiveSkill(skillId);
+          return {
+            id: cmd.id,
+            status: res.ok ? 'executed' : 'failed',
+            resultMessage: res.ok ? `已归档 Skill: ${res.archived?.name ?? skillId}` : (res.error ?? '归档失败'),
+          };
+        }
+        case 'archive_unused_skills': {
+          const source = typeof cmd.payload.source === 'string' ? (cmd.payload.source as never) : undefined;
+          const res = this.deps.skillService.archiveUnusedSkills({ source });
+          return {
+            id: cmd.id,
+            status: 'executed',
+            resultMessage: `已批量归档 ${res.archivedCount} 个 30d 未使用 Skill（跳过 ${res.skippedCount} 个保护项）`,
+          };
+        }
+        case 'restore_skill': {
+          const archiveId = String(cmd.payload.archiveId ?? '');
+          const res = this.deps.skillService.restoreArchivedSkill(archiveId);
+          return {
+            id: cmd.id,
+            status: res.ok ? 'executed' : 'failed',
+            resultMessage: res.ok ? `已恢复 Skill: ${res.restoredName ?? archiveId}` : (res.error ?? '恢复失败'),
+          };
+        }
+        case 'toggle_plugin': {
+          const pluginName = String(cmd.payload.pluginName ?? '');
+          const enabled = Boolean(cmd.payload.enabled);
+          const res = this.deps.skillService.toggleAgyPlugin(pluginName, enabled);
+          return {
+            id: cmd.id,
+            status: res.ok ? 'executed' : 'failed',
+            resultMessage: res.ok
+              ? `插件 ${pluginName} 已${enabled ? '启用' : '禁用'}`
+              : (res.error ?? '切换失败'),
+          };
+        }
         default:
           return {
             id: cmd.id,
@@ -552,6 +600,7 @@ export class CloudSyncService {
         sessions: this.deps.sessionService.list({ limit: 120 }),
         skills: this.deps.skillService.listSkills(),
         mcpServers: this.deps.skillService.listMcpServers(),
+        skillsTelemetry: this.deps.skillService.getTelemetry(),
         radarReport: latestRadar?.report ?? null,
         radarItems: latestRadar?.items ?? [],
         auditLogs: this.deps.watchdog.listActions(60, undefined, { includeDiagnostics: false }),

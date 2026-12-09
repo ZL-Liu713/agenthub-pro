@@ -528,7 +528,7 @@ export async function buildApp(options: {
     return { ok: true, action };
   });
 
-  // Skills & MCP
+  // Skills, Tools & MCP Management
   app.get('/api/skills', async (req) => {
     const q = req.query as { q?: string; source?: SkillSource; conflictsOnly?: string };
     const skills = skillService.listSkills({
@@ -537,17 +537,58 @@ export async function buildApp(options: {
       conflictsOnly: q.conflictsOnly === 'true',
     });
     const mcpServers = skillService.listMcpServers();
-    return { skills, mcpServers };
+    const telemetry = skillService.getTelemetry();
+    return { skills, mcpServers, telemetry };
+  });
+
+  app.get('/api/skills/telemetry', async (req) => {
+    const q = req.query as { force?: string };
+    return skillService.getTelemetry({ force: q.force === 'true' });
   });
 
   app.post('/api/skills/scan', async () => {
     const result = skillService.scanAll();
+    const telemetry = skillService.getTelemetry({ force: true });
     return {
       skillsCount: result.skills.length,
       mcpCount: result.mcpServers.length,
       skills: result.skills,
       mcpServers: result.mcpServers,
+      telemetry,
     };
+  });
+
+  app.post('/api/skills/archive-unused', async (req) => {
+    const body = (req.body ?? {}) as { ids?: string[]; source?: SkillSource };
+    return skillService.archiveUnusedSkills({
+      ids: Array.isArray(body.ids) ? body.ids : undefined,
+      source: body.source,
+    });
+  });
+
+  app.post('/api/skills/archived/:archiveId/restore', async (req, reply) => {
+    const { archiveId } = req.params as { archiveId: string };
+    const res = skillService.restoreArchivedSkill(archiveId);
+    if (!res.ok) return reply.code(400).send(res);
+    return res;
+  });
+
+  app.post('/api/skills/plugins/:name/toggle', async (req, reply) => {
+    const { name } = req.params as { name: string };
+    const body = (req.body ?? {}) as { enabled?: boolean };
+    if (typeof body.enabled !== 'boolean') {
+      return reply.code(400).send({ ok: false, error: 'enabled (boolean) is required' });
+    }
+    const res = skillService.toggleAgyPlugin(name, body.enabled);
+    if (!res.ok) return reply.code(400).send(res);
+    return res;
+  });
+
+  app.post('/api/skills/:id/archive', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const res = skillService.archiveSkill(id);
+    if (!res.ok) return reply.code(400).send(res);
+    return res;
   });
 
   app.get('/api/skills/:id', async (req, reply) => {

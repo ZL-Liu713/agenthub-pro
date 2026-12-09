@@ -119,6 +119,7 @@ export type SkillSource =
   | 'agy-plugin'
   | 'agy-builtin'
   | 'codex'
+  | 'claude'
   | 'agents-shared'
   | 'botmux';
 
@@ -135,6 +136,11 @@ export interface SkillAsset {
   lastUsedAt: string | null;
   hasConflict: boolean;
   conflictCount: number;
+  sizeBytes?: number;
+  sessions30d?: number;
+  runtimes30d?: RuntimeKind[];
+  canArchive?: boolean;
+  protectedReason?: string | null;
 }
 
 export interface McpServerAsset {
@@ -144,6 +150,82 @@ export interface McpServerAsset {
   command: string | null;
   enabled: boolean;
   status: 'configured' | 'running' | 'unknown';
+  calls30d?: number;
+  activeTools30d?: number;
+}
+
+export type ToolCategory =
+  | 'shell'
+  | 'file'
+  | 'search'
+  | 'edit'
+  | 'polling'
+  | 'mcp'
+  | 'agent'
+  | 'web'
+  | 'other';
+
+export interface ToolUsageMetric {
+  name: string;
+  category: ToolCategory;
+  calls30d: number;
+  calls7d: number;
+  sessions30d: number;
+  byRuntime: Partial<Record<RuntimeKind, number>>;
+  lastUsedAt: string | null;
+  isPollingRisk: boolean;
+  mcpServer: string | null;
+}
+
+export interface PluginAsset {
+  name: string;
+  enabled: boolean;
+  skillsCount: number;
+  usedSkills30d: number;
+  hasMcp: boolean;
+  hasRules: boolean;
+  hasHooks: boolean;
+}
+
+export interface ArchivedSkillItem {
+  id: string;
+  name: string;
+  source: SkillSource;
+  pluginName: string | null;
+  originalDir: string;
+  archiveDir: string;
+  archivedAt: string;
+}
+
+export interface RuntimeSkillToolSummary {
+  runtime: RuntimeKind;
+  toolCalls30d: number;
+  skillCalls30d: number;
+  pollingCalls30d: number;
+  sessions30d: number;
+}
+
+export interface SkillToolsTelemetry {
+  generatedAt: string;
+  windowDays: number;
+  summary: {
+    totalSkills: number;
+    usedSkills30d: number;
+    unusedSkills30d: number;
+    archivableUnusedCount: number;
+    archivedSkillsCount: number;
+    estimatedPromptTokens: number;
+    totalToolCalls30d: number;
+    totalToolCalls7d: number;
+    pollingCalls30d: number;
+    pollingSharePct: number;
+    activeMcpTools30d: number;
+    scannedSessions30d: number;
+  };
+  tools: ToolUsageMetric[];
+  byRuntime: RuntimeSkillToolSummary[];
+  plugins: PluginAsset[];
+  archivedSkills: ArchivedSkillItem[];
 }
 
 export type IncidentType =

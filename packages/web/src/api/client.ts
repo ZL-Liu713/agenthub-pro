@@ -18,6 +18,8 @@ import type {
   RemoteHostSnapshot,
   RuntimeSnapshot,
   SkillAsset,
+  SkillSource,
+  SkillToolsTelemetry,
   TaskEvent,
   TaskRecord,
   TaskRunPermission,
@@ -190,12 +192,41 @@ export const api = {
     if (params?.source) sp.set('source', params.source);
     if (params?.conflictsOnly) sp.set('conflictsOnly', 'true');
     const qs = sp.toString();
-    return request<{ skills: SkillAsset[]; mcpServers: McpServerAsset[] }>(
-      `/api/skills${qs ? `?${qs}` : ''}`
-    );
+    return request<{
+      skills: SkillAsset[];
+      mcpServers: McpServerAsset[];
+      telemetry: SkillToolsTelemetry;
+    }>(`/api/skills${qs ? `?${qs}` : ''}`);
   },
+  getSkillsTelemetry: (force = false) =>
+    request<SkillToolsTelemetry>(`/api/skills/telemetry${force ? '?force=true' : ''}`),
   scanSkills: () =>
-    request<{ skillsCount: number; mcpCount: number }>('/api/skills/scan', { method: 'POST' }),
+    request<{
+      skillsCount: number;
+      mcpCount: number;
+      skills: SkillAsset[];
+      mcpServers: McpServerAsset[];
+      telemetry: SkillToolsTelemetry;
+    }>('/api/skills/scan', { method: 'POST' }),
+  archiveSkill: (id: string) =>
+    request<{ ok: boolean; error?: string }>(`/api/skills/${encodeURIComponent(id)}/archive`, {
+      method: 'POST',
+    }),
+  archiveUnusedSkills: (body?: { ids?: string[]; source?: SkillSource }) =>
+    request<{ ok: boolean; archivedCount: number; skippedCount: number; archivedNames: string[] }>(
+      '/api/skills/archive-unused',
+      { method: 'POST', body: JSON.stringify(body ?? {}) }
+    ),
+  restoreArchivedSkill: (archiveId: string) =>
+    request<{ ok: boolean; restoredName?: string; error?: string }>(
+      `/api/skills/archived/${encodeURIComponent(archiveId)}/restore`,
+      { method: 'POST' }
+    ),
+  toggleAgyPlugin: (name: string, enabled: boolean) =>
+    request<{ ok: boolean; pluginName?: string; enabled?: boolean; error?: string }>(
+      `/api/skills/plugins/${encodeURIComponent(name)}/toggle`,
+      { method: 'POST', body: JSON.stringify({ enabled }) }
+    ),
   getSkillDetail: (id: string) =>
     request<{ skill: SkillAsset; content: string; peers: SkillAsset[] }>(`/api/skills/${id}`),
 
