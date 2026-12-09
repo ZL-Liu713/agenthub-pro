@@ -36,12 +36,14 @@ import {
 } from '../src/services/sessionService.js';
 import {
   RemoteHostService,
+  REMOTE_PROBE_PY,
   isValidRemoteTarget,
   wrapCompressedPython,
   computeRemoteProbeBackoffSec,
 } from '../src/services/remoteHostService.js';
 import { HistoryService, buildRemoteHistoryScript, computeStreaks, toShanghaiDate } from '../src/services/historyService.js';
 import { countRecentErrorLines, parseWindowsProcessesJson } from '../src/utils/exec.js';
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 
@@ -2176,5 +2178,204 @@ describe('Windows 11 cross-platform compatibility', () => {
       },
     ]);
     expect(orcaSnap.pids).toEqual([2222]);
+  });
+});
+
+describe('Claude JSONL metadata flush & local slash command filtering', () => {
+  it('ignores Claude cost-state mtime flushes and local slash commands in remote probe and history', async () => {
+    const tmpHome = makeTempHome();
+    const projDir = path.join(tmpHome, '.claude', 'projects', '-tmp-demo-workspace');
+    fs.mkdirSync(projDir, { recursive: true });
+
+    const nowMs = Date.now();
+    const isoAt = (deltaMs: number) => new Date(nowMs + deltaMs).toISOString();
+    const sixDaysAgo = -6 * 86_400_000;
+    const fiveDaysAgo = -5 * 86_400_000;
+    const threeDaysAgo = -3 * 86_400_000;
+
+    // 1. Old finished session whose file mtime was refreshed NOW by cost-state / api-request-route,
+    //    with an intermediate /model local slash command stored as type="user"
+    const ghostLines = [
+      JSON.stringify({
+        type: 'user',
+        cwd: '/tmp/demo-workspace',
+        timestamp: isoAt(sixDaysAgo - 60_000),
+        message: { role: 'user', content: 'Inspect parser behavior in demo-workspace' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        cwd: '/tmp/demo-workspace',
+        timestamp: isoAt(sixDaysAgo),
+        message: {
+          role: 'assistant',
+          model: 'claude-opus-4',
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 1200, output_tokens: 400 },
+          content: [{ type: 'text', text: 'Analysis finished with no remaining blockers.' }],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        cwd: '/tmp/demo-workspace',
+        timestamp: isoAt(fiveDaysAgo - 500),
+        isMeta: true,
+        message: { role: 'user', content: '<local-command-caveat>local only</local-command-caveat>' },
+      }),
+      JSON.stringify({
+        type: 'user',
+        cwd: '/tmp/demo-workspace',
+        timestamp: isoAt(fiveDaysAgo),
+        message: { role: 'user', content: '<command-name>/model</command-name>\n<command-message>model</command-message>' },
+      }),
+      JSON.stringify({
+        type: 'user',
+        cwd: '/tmp/demo-workspace',
+        timestamp: isoAt(fiveDaysAgo + 500),
+        message: { role: 'user', content: '<local-command-stdout>Set model to Opus</local-command-stdout>' },
+      }),
+      JSON.stringify({ type: 'last-prompt', lastPrompt: 'Inspect parser behavior', sessionId: 'ghost-cost-state' }),
+      JSON.stringify({ type: 'cost-state', sessionId: 'ghost-cost-state', totalCostUSD: 12.34 }),
+      JSON.stringify({ type: 'derived-from', v: 1, sessionId: 'ghost-cost-state', sessions: [] }),
+      JSON.stringify({ type: 'api-request-route', provider: 'unrecorded', sessionId: 'ghost-cost-state' }),
+    ];
+    fs.writeFileSync(path.join(projDir, 'ghost-cost-state.jsonl'), ghostLines.join('\n') + '\n', 'utf8');
+
+    // 2. Old 3-day-old session with system:turn_duration flushed by cost-state NOW -> must be idle, NOT completed
+    const oldFlushLines = [
+      JSON.stringify({
+        type: 'user',
+        cwd: '/tmp/demo-workspace',
+        timestamp: isoAt(threeDaysAgo - 30_000),
+        message: { role: 'user', content: 'Check deployment logs' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        cwd: '/tmp/demo-workspace',
+        timestamp: isoAt(threeDaysAgo - 5_000),
+        message: {
+          role: 'assistant',
+          model: 'claude-opus-4',
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 500, output_tokens: 100 },
+          content: [{ type: 'text', text: 'Logs look clean.' }],
+        },
+      }),
+      JSON.stringify({
+        type: 'system',
+        subtype: 'turn_duration',
+        durationMs: 25000,
+        timestamp: isoAt(threeDaysAgo),
+      }),
+      JSON.stringify({ type: 'cost-state', sessionId: 'old-cost-flush', totalCostUSD: 1.5 }),
+    ];
+    fs.writeFileSync(path.join(projDir, 'old-cost-flush.jsonl'), oldFlushLines.join('\n') + '\n', 'utf8');
+
+    // 3. Genuine active Claude session currently mid-tool-loop -> must be running
+    const activeLines = [
+      JSON.stringify({
+        type: 'user',
+        cwd: '/tmp/demo-workspace',
+        timestamp: isoAt(-20_000),
+        message: { role: 'user', content: 'Run unit test suite and fix failures' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        cwd: '/tmp/demo-workspace',
+        timestamp: isoAt(-12_000),
+        message: {
+          role: 'assistant',
+          model: 'claude-opus-4',
+          stop_reason: 'tool_use',
+          usage: { input_tokens: 800, output_tokens: 120 },
+          content: [{ type: 'tool_use', id: 'tu_1', name: 'Bash', input: { command: 'npm test' } }],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        cwd: '/tmp/demo-workspace',
+        timestamp: isoAt(-4_000),
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'ok' }],
+        },
+      }),
+    ];
+    fs.writeFileSync(path.join(projDir, 'active-tool-loop.jsonl'), activeLines.join('\n') + '\n', 'utf8');
+
+    // 4. Genuine recently finished session (60s ago) -> must be completed
+    const recentDoneLines = [
+      JSON.stringify({
+        type: 'user',
+        cwd: '/tmp/demo-workspace',
+        timestamp: isoAt(-120_000),
+        message: { role: 'user', content: 'Summarize diff' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        cwd: '/tmp/demo-workspace',
+        timestamp: isoAt(-60_000),
+        message: {
+          role: 'assistant',
+          model: 'claude-opus-4',
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 900, output_tokens: 200 },
+          content: [{ type: 'text', text: 'Diff summary ready.' }],
+        },
+      }),
+      JSON.stringify({
+        type: 'system',
+        subtype: 'turn_duration',
+        durationMs: 60000,
+        timestamp: isoAt(-59_000),
+      }),
+    ];
+    fs.writeFileSync(path.join(projDir, 'recent-done.jsonl'), recentDoneLines.join('\n') + '\n', 'utf8');
+
+    const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+    const pyCheck = spawnSync(pyBin, ['--version'], { encoding: 'utf8' });
+    if (pyCheck.status === 0) {
+      const res = spawnSync(pyBin, ['-'], {
+        input: REMOTE_PROBE_PY,
+        encoding: 'utf8',
+        env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome },
+        timeout: 15_000,
+      });
+      expect(res.status).toBe(0);
+      const parsed = JSON.parse(res.stdout) as {
+        sessions: Array<{
+          runtime: string;
+          externalId: string;
+          status: string;
+          lastActivityAt: string;
+          lastUserInputAt: string | null;
+        }>;
+      };
+      const byId = new Map(
+        parsed.sessions.filter((s) => s.runtime === 'claude').map((s) => [s.externalId, s])
+      );
+      expect(byId.get('ghost-cost-state')?.status).toBe('idle');
+      expect(Date.parse(byId.get('ghost-cost-state')!.lastActivityAt)).toBeLessThan(nowMs - 5 * 86_400_000);
+      expect(byId.get('old-cost-flush')?.status).toBe('idle');
+      expect(Date.parse(byId.get('old-cost-flush')!.lastActivityAt)).toBeLessThan(nowMs - 2 * 86_400_000);
+      expect(byId.get('active-tool-loop')?.status).toBe('running');
+      expect(byId.get('active-tool-loop')?.lastUserInputAt).toBeTruthy();
+      expect(byId.get('recent-done')?.status).toBe('completed');
+    }
+
+    // Local HistoryService must keep the genuine 6-day-old turn while skipping /model on day -5
+    const appDb = createDatabase(':memory:');
+    const historySvc = new HistoryService(appDb, tmpHome);
+    await historySvc.syncAll({ full: true, includeRemote: false, includeGit: false });
+    const sixDayDate = toShanghaiDate(nowMs + sixDaysAgo);
+    const fiveDayDate = toShanghaiDate(nowMs + fiveDaysAgo);
+    const ghostOnSixDay = appDb.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM history_session_days WHERE date = ? AND session_id = 'ghost-cost-state'`)
+      .get(sixDayDate) as { cnt: number };
+    const ghostOnFiveDay = appDb.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM history_session_days WHERE date = ? AND session_id = 'ghost-cost-state'`)
+      .get(fiveDayDate) as { cnt: number };
+    expect(ghostOnSixDay.cnt).toBe(1);
+    expect(ghostOnFiveDay.cnt).toBe(0);
+    appDb.close();
   });
 });

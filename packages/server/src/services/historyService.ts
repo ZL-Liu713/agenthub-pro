@@ -728,8 +728,8 @@ if os.path.isdir(claude_dir):
                     if not ws and o.get("cwd"):
                         ws = norm_ws(o.get("cwd"))
                     ot = o.get("type")
-                    ts = parse_ts(o.get("timestamp")) or st.st_mtime
-                    if ts < HARD_MIN_TS:
+                    ts = parse_ts(o.get("timestamp"))
+                    if ts is None or ts < HARD_MIN_TS:
                         continue
                     d = sh_date(ts)
                     if not d:
@@ -751,8 +751,15 @@ if os.path.isdir(claude_dir):
                                     texts.append(blk["text"])
                                 elif bt == "tool_use":
                                     has_tool_use = True
-                    joined = clean("\n".join(texts), 200)
-                    if ot == "user" and joined and not o.get("isMeta"):
+                    raw_joined = "\n".join(texts).strip()
+                    joined = clean(raw_joined, 200)
+                    is_local_cmd = raw_joined.lstrip().startswith((
+                        "<command-name>",
+                        "<local-command-",
+                        "<system-reminder>",
+                        "This session is being continued from a previous conversation",
+                    ))
+                    if ot == "user" and joined and not o.get("isMeta") and not o.get("isSidechain") and not is_local_cmd:
                         if not first_user:
                             first_user = joined[:110]
                         pending = True
@@ -1666,6 +1673,7 @@ export class HistoryService {
                   type?: string;
                   cwd?: string;
                   isMeta?: boolean;
+                  isSidechain?: boolean;
                   timestamp?: string;
                   message?: {
                     model?: string;
@@ -1680,8 +1688,8 @@ export class HistoryService {
                 };
                 if (!ws && o.cwd) ws = normalizeWorkspaceUri(o.cwd);
                 const parsedMs = o.timestamp ? Date.parse(o.timestamp) : NaN;
-                const tsMs = Number.isNaN(parsedMs) ? fstat.mtimeMs : parsedMs;
-                if (tsMs < hardMinMs) continue;
+                if (Number.isNaN(parsedMs) || parsedMs < hardMinMs) continue;
+                const tsMs = parsedMs;
                 const d = toShanghaiDate(tsMs);
                 if (!d) continue;
                 const msg = o.message;
@@ -1696,8 +1704,12 @@ export class HistoryService {
                     else if (blk?.type === 'tool_use') hasToolUse = true;
                   }
                 }
-                const joined = cleanText(texts.join('\n'), 200);
-                if (o.type === 'user' && joined && !o.isMeta) {
+                const rawJoined = texts.join('\n').trim();
+                const joined = cleanText(rawJoined, 200);
+                const isLocalCmd = /^(?:<command-name>|<local-command-|<system-reminder>|This session is being continued from a previous conversation)/i.test(
+                  rawJoined
+                );
+                if (o.type === 'user' && joined && !o.isMeta && !o.isSidechain && !isLocalCmd) {
                   if (!firstUser) firstUser = joined.slice(0, 110);
                   pending = true;
                   pendingDate = d;

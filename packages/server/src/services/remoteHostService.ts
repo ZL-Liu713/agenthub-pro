@@ -119,7 +119,7 @@ function runCommandWithStdin(
  * Self-contained, strictly read-only Python 3 probe executed over stdin via SSH.
  * Writes ZERO files on the remote host and opens all SQLite stores read-only.
  */
-const REMOTE_PROBE_PY = String.raw`
+export const REMOTE_PROBE_PY = String.raw`
 import glob, html, json, os, platform, re, socket, sqlite3, subprocess, time
 from datetime import datetime, timezone
 
@@ -659,18 +659,22 @@ claude_files.sort(key=lambda x: x[1], reverse=True)
 for fp, mt in claude_files[:35]:
     ext_id = os.path.splitext(os.path.basename(fp))[0]
     head = read_head_lines(fp, 24, 32000)
-    tail = read_tail_lines(fp, 80, 140000)
+    tail = read_tail_lines(fp, 180, 262144)
     title = None
     cwd = git_branch = model = last_reply = last_reply_raw = last_role = None
     active_tools = []
     asked_q = False
     ended_final = False
+    thinking_active = False
+    last_msg_ts = None
+    last_user_ts = None
     tokens = 0
     steps = 0
 
     def extract_text_and_tools(msg):
         content = msg.get("content") if isinstance(msg, dict) else None
         texts, tools = [], []
+        has_tool_result = False
         if isinstance(content, str):
             texts.append(content)
         elif isinstance(content, list):
@@ -682,7 +686,18 @@ for fp, mt in claude_files[:35]:
                     texts.append(str(b["text"]))
                 elif bt == "tool_use" and b.get("name"):
                     tools.append(str(b["name"]))
-        return "\n".join(texts).strip(), tools
+                elif bt == "tool_result":
+                    has_tool_result = True
+        return "\n".join(texts).strip(), tools, has_tool_result
+
+    def is_local_claude_meta(txt):
+        s = (txt or "").lstrip()
+        return s.startswith((
+            "<command-name>",
+            "<local-command-",
+            "<system-reminder>",
+            "This session is being continued from a previous conversation",
+        ))
 
     for ln in head:
         if not ln.startswith("{"):
@@ -697,9 +712,9 @@ for fp, mt in claude_files[:35]:
             git_branch = str(o["gitBranch"])
         if o.get("type") == "summary" and o.get("summary") and not title:
             title = clean_text(o["summary"], 110)
-        if o.get("type") == "user" and not title and not o.get("isMeta"):
-            txt, _ = extract_text_and_tools(o.get("message") or {})
-            if txt.lstrip().startswith(("<command-name>", "<local-command", "<system-reminder>")):
+        if o.get("type") == "user" and not title and not o.get("isMeta") and not o.get("isSidechain"):
+            txt, _, _ = extract_text_and_tools(o.get("message") or {})
+            if is_local_claude_meta(txt):
                 continue
             cleaned = clean_text(txt, 110)
             cleaned = re.sub(r"^\[本条是话题内的回复[^\]]*\]\s*", "", cleaned).strip()
@@ -721,18 +736,35 @@ for fp, mt in claude_files[:35]:
         if ot == "summary" and o.get("summary"):
             title = clean_text(o["summary"], 110)
         elif ot == "user":
+            if o.get("isMeta") or o.get("isSidechain"):
+                continue
+            txt, _, has_tool_result = extract_text_and_tools(o.get("message") or {})
+            if (not has_tool_result) and (not txt or is_local_claude_meta(txt)):
+                continue
             steps += 1
             last_role = "user"
             ended_final = False
+            thinking_active = False
+            msg_ts = parse_iso_ts(o.get("timestamp"))
+            if msg_ts is not None:
+                last_msg_ts = max(last_msg_ts, msg_ts) if last_msg_ts is not None else msg_ts
+                if not has_tool_result:
+                    last_user_ts = max(last_user_ts, msg_ts) if last_user_ts is not None else msg_ts
         elif ot == "assistant":
+            if o.get("isSidechain"):
+                continue
             steps += 1
             last_role = "assistant"
             msg = o.get("message") or {}
+            stop_reason = str(msg.get("stop_reason") or "").strip()
             if msg.get("model"):
                 model = str(msg["model"])
             u = msg.get("usage") or {}
             tokens += int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
-            txt, tools = extract_text_and_tools(msg)
+            txt, tools, _ = extract_text_and_tools(msg)
+            msg_ts = parse_iso_ts(o.get("timestamp"))
+            if msg_ts is not None:
+                last_msg_ts = max(last_msg_ts, msg_ts) if last_msg_ts is not None else msg_ts
             if txt and txt not in ("BOTMUX_NOTHING_TO_SEND", "NO_REPLY"):
                 last_reply_raw = txt
                 last_reply = clean_text(txt, 280)
@@ -740,24 +772,48 @@ for fp, mt in claude_files[:35]:
                 active_tools = tools
                 asked_q = "AskUserQuestion" in tools
                 ended_final = False
+                thinking_active = False
             else:
                 active_tools = []
                 asked_q = False
-                if txt:
+                if txt or stop_reason in ("end_turn", "stop_sequence", "max_tokens"):
                     ended_final = True
+                    thinking_active = False
+                else:
+                    ended_final = False
+                    thinking_active = True
+        elif ot == "system" and o.get("subtype") == "turn_duration":
+            ended_final = True
+            active_tools = []
+            asked_q = False
+            thinking_active = False
+            msg_ts = parse_iso_ts(o.get("timestamp"))
+            if msg_ts is not None:
+                last_msg_ts = max(last_msg_ts, msg_ts) if last_msg_ts is not None else msg_ts
+        elif ot == "progress":
+            if (not ended_final) and active_tools:
+                msg_ts = parse_iso_ts(o.get("timestamp"))
+                if msg_ts is not None:
+                    last_msg_ts = max(last_msg_ts, msg_ts) if last_msg_ts is not None else msg_ts
 
-    age_sec = NOW - mt
+    effective_ts = last_msg_ts
+    age_sec = max(0.0, NOW - effective_ts) if effective_ts is not None else 1e9
     age_min = age_sec / 60.0
     status = "idle"
-    if asked_q and age_min <= 720:
-        status = "waiting_input"
-    elif (not ended_final) and ((active_tools and age_sec <= 120) or (last_role == "user" and age_sec <= 120) or age_sec <= 25):
-        status = "running"
-    elif age_min <= 1440:
-        if last_reply_raw and age_min <= 360 and asks_for_input(last_reply_raw):
+    if effective_ts is not None:
+        if asked_q and age_min <= 720:
             status = "waiting_input"
-        elif last_reply or steps >= 2:
-            status = "completed"
+        elif (not ended_final) and (
+            (active_tools and age_sec <= 120)
+            or (last_role == "user" and age_sec <= 120)
+            or (thinking_active and age_sec <= 45)
+        ):
+            status = "running"
+        elif age_min <= 1440:
+            if last_reply_raw and age_min <= 360 and asks_for_input(last_reply_raw):
+                status = "waiting_input"
+            elif last_reply or steps >= 2:
+                status = "completed"
 
     sessions.append({
         "runtime": "claude",
@@ -770,8 +826,8 @@ for fp, mt in claude_files[:35]:
         "gitBranch": git_branch,
         "stepCount": steps,
         "tokensUsed": tokens,
-        "lastActivityAt": iso(mt),
-        "lastUserInputAt": None,
+        "lastActivityAt": iso(effective_ts if effective_ts is not None else mt),
+        "lastUserInputAt": iso(last_user_ts) if last_user_ts is not None else None,
         "sourceMeta": {
             "lastReply": last_reply,
             "activeTools": active_tools,
