@@ -424,6 +424,50 @@ export class CloudSyncService {
               : (res.error ?? '切换失败'),
           };
         }
+        case 'update_digest_schedule': {
+          const enabled =
+            typeof cmd.payload.enabled === 'boolean'
+              ? cmd.payload.enabled
+              : this.deps.db.getSettings().dailyDigestEnabled;
+          const rawHour = Number(cmd.payload.hour);
+          const rawMinute = Number(cmd.payload.minute);
+          if (
+            !Number.isInteger(rawHour) ||
+            rawHour < 0 ||
+            rawHour > 23 ||
+            !Number.isInteger(rawMinute) ||
+            rawMinute < 0 ||
+            rawMinute > 59
+          ) {
+            return {
+              id: cmd.id,
+              status: 'failed',
+              resultMessage: '触发时间格式非法，小时需为 0-23、分钟需为 0-59',
+            };
+          }
+          const updated = this.deps.db.updateSettings({
+            dailyDigestEnabled: enabled,
+            dailyDigestHour: rawHour,
+            dailyDigestMinute: rawMinute,
+          });
+          const resetTodayLock = Boolean(cmd.payload.resetTodayLock);
+          if (enabled && resetTodayLock) {
+            this.deps.inboxDigest?.resetTodayDigestPushLock();
+          }
+          this.deps.notifier.emitEvent('settings_updated', {
+            dailyDigestEnabled: updated.dailyDigestEnabled,
+            dailyDigestHour: updated.dailyDigestHour,
+            dailyDigestMinute: updated.dailyDigestMinute,
+          });
+          const hhmm = `${String(rawHour).padStart(2, '0')}:${String(rawMinute).padStart(2, '0')}`;
+          return {
+            id: cmd.id,
+            status: 'executed',
+            resultMessage: enabled
+              ? `已设置每日战报定时推送为 ${hhmm}${resetTodayLock ? '（今日按新时间生效）' : ''}`
+              : '已关闭每日战报定时自动推送',
+          };
+        }
         default:
           return {
             id: cmd.id,

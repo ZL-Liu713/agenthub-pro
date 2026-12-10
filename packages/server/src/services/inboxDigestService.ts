@@ -2156,6 +2156,14 @@ export class InboxDigestService {
     };
   }
 
+  resetTodayDigestPushLock(now = new Date()): void {
+    const clock = getShanghaiClock(now);
+    const lastDate = this.getStateValue<string>('last_daily_digest_date');
+    if (lastDate === clock.dateKey) {
+      this.deps.db.db.prepare('DELETE FROM state_kv WHERE key = ?').run('last_daily_digest_date');
+    }
+  }
+
   async maybeRunScheduledDigest(now = new Date()): Promise<boolean> {
     const settings = this.deps.db.getSettings();
     if (!settings.dailyDigestEnabled || settings.killSwitch) return false;

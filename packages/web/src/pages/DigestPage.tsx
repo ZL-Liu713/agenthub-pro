@@ -745,18 +745,24 @@ export function DigestPage({
                   <Flame className="h-3 w-3" /> 连续 {cmp.currentStreakDays} 天
                 </span>
               )}
-              <span className="inline-flex items-center gap-1 text-slate-400">
-                <Bell className="h-3 w-3 text-slate-500" />
+              <button
+                type="button"
+                onClick={() => setShowSettings((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-700/70 bg-slate-950/60 px-2 py-0.5 text-slate-300 transition hover:border-cyan-500/40 hover:text-cyan-200"
+                title="点击展开/收起底部定时战报与飞书推送时间设置"
+              >
+                <Bell className="h-3 w-3 text-cyan-400" />
                 {report?.pushedAt
                   ? `已推送 ${new Date(report.pushedAt).toLocaleTimeString('zh-CN', {
                       hour: '2-digit',
                       minute: '2-digit',
                       hour12: false,
-                    })}`
-                  : settings?.dailyDigestEnabled
-                    ? `自动推送 ${String(settings.dailyDigestHour).padStart(2, '0')}:${String(settings.dailyDigestMinute).padStart(2, '0')}`
-                    : '自动推送未开启'}
-              </span>
+                    })} | `
+                  : ''}
+                {settings?.dailyDigestEnabled
+                  ? `自动推送 ${String(settings.dailyDigestHour).padStart(2, '0')}:${String(settings.dailyDigestMinute).padStart(2, '0')}`
+                  : '自动推送未开启'}
+              </button>
             </div>
 
             <h2 className="text-lg font-semibold tracking-tight text-white">

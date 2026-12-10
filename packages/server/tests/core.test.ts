@@ -2491,4 +2491,48 @@ describe('Skills & Tools 30d telemetry, archive/restore and plugin toggle', () =
 
     appDb.close();
   });
+
+  it('supports resetting today daily digest lock when schedule time is updated', async () => {
+    const tmpHome = makeTempHome();
+    const appDb = createDatabase(':memory:');
+    const runtimes = new RuntimeRegistryService(appDb, []);
+    const sessions = new SessionService(appDb, tmpHome);
+    const tasks = new TaskService(appDb, tmpHome);
+    const notifier = new NotificationService(appDb, tmpHome);
+    const watchdog = new WatchdogService(appDb, runtimes, sessions, tasks, notifier, {
+      homeDir: tmpHome,
+      executor: async () => ({ ok: true, output: 'ok' }),
+    });
+    const usage = new UsageService(tmpHome);
+    const runner = new TaskRunnerService(appDb, tasks, notifier);
+    const inboxDigest = new InboxDigestService(
+      {
+        db: appDb,
+        runtimeRegistry: runtimes,
+        sessionService: sessions,
+        taskService: tasks,
+        watchdog,
+        usageService: usage,
+        taskRunner: runner,
+        notifier,
+      },
+      tmpHome
+    );
+
+    const fixedNow = new Date('2026-12-10T13:00:00.000Z'); // 21:00 Shanghai
+    appDb.db
+      .prepare(
+        `INSERT INTO state_kv (key, value_json, updated_at) VALUES ('last_daily_digest_date', '"2026-12-10"', ?)`
+      )
+      .run(fixedNow.toISOString());
+    appDb.updateSettings({ dailyDigestEnabled: true, dailyDigestHour: 21, dailyDigestMinute: 30 });
+    inboxDigest.resetTodayDigestPushLock(fixedNow);
+    const row = appDb.db
+      .prepare(`SELECT value_json FROM state_kv WHERE key = 'last_daily_digest_date'`)
+      .get();
+    expect(row).toBeUndefined();
+    expect(appDb.getSettings().dailyDigestHour).toBe(21);
+    expect(appDb.getSettings().dailyDigestMinute).toBe(30);
+    appDb.close();
+  });
 });
