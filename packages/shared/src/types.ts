@@ -1001,6 +1001,7 @@ export interface HistoryDayDetailResponse {
   commits: Array<{ repoName: string; hash: string; subject: string; time: string; author?: string }>;
   tasksDoneList: Array<{ id: string; title: string; priority: string; category: string; updatedAt: string }>;
   ackedCount: number;
+  hourlyTurns?: number[];
 }
 
 export const ALLOWED_TASK_TRANSITIONS: Record<TaskStatus, TaskStatus[]> = {

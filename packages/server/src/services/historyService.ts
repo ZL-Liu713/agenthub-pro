@@ -2587,6 +2587,21 @@ export class HistoryService {
           )?.c ?? 0)
         : 0;
 
+    const hourlyTurns = new Array<number>(24).fill(0);
+    const hrRows = this.db.db
+      .prepare(
+        `SELECT hour, SUM(turns) AS turns
+         FROM history_hourly_turns
+         WHERE ${clauses.join(' AND ')}
+         GROUP BY hour`
+      )
+      .all(...args) as Array<{ hour: number; turns: number }>;
+    for (const hr of hrRows) {
+      if (hr.hour >= 0 && hr.hour < 24) {
+        hourlyTurns[hr.hour] = Number(hr.turns ?? 0);
+      }
+    }
+
     return {
       date,
       timezone: TZ,
@@ -2611,6 +2626,7 @@ export class HistoryService {
       commits,
       tasksDoneList,
       ackedCount,
+      hourlyTurns,
     };
   }
 

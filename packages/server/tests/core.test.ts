@@ -2062,6 +2062,8 @@ describe('HistoryService multi-day turn splitting, dedup & streak analytics', ()
     expect(d1Codex?.tokensTotal).toBe(30_000);
     expect(d1.tasksDoneList).toHaveLength(1);
     expect(d1.ackedCount).toBe(1);
+    expect(d1.hourlyTurns).toHaveLength(24);
+    expect(d1.hourlyTurns!.reduce((a, b) => a + b, 0)).toBeGreaterThan(0);
 
     // Ensure compact cloud snapshot bundles overview + bounded recent active day details
     const cloudSnap = svc.buildCloudSnapshot(1);
@@ -2070,6 +2072,7 @@ describe('HistoryService multi-day turn splitting, dedup & streak analytics', ()
     expect(Object.keys(cloudSnap.recentDays)).toEqual([day1]);
     expect(cloudSnap.recentDays[day1].sessions.length).toBeLessThanOrEqual(15);
     expect(cloudSnap.recentDays[day1].sessions.every((s) => s.title.length <= 100)).toBe(true);
+    expect(cloudSnap.recentDays[day1].hourlyTurns).toEqual(d1.hourlyTurns);
 
     // Ensure remote python script builder injects numeric SINCE_TS cleanly
     const pyScript = buildRemoteHistoryScript(1234567);
