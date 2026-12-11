@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 import { createDatabase } from '../src/db/database.js';
 import {
@@ -16,7 +17,11 @@ import { TaskService } from '../src/services/taskService.js';
 import { NotificationService } from '../src/services/notificationService.js';
 import { WatchdogService, isL3Forbidden } from '../src/services/watchdogService.js';
 import { RadarService } from '../src/services/radarService.js';
-import { UsageService } from '../src/services/usageService.js';
+import {
+  UsageService,
+  estimateModelCostUsd,
+  parseCodexRolloutDailyUsage,
+} from '../src/services/usageService.js';
 import { TaskRunnerService } from '../src/services/taskRunnerService.js';
 import {
   InboxDigestService,
@@ -2534,5 +2539,239 @@ describe('Skills & Tools 30d telemetry, archive/restore and plugin toggle', () =
     expect(appDb.getSettings().dailyDigestHour).toBe(21);
     expect(appDb.getSettings().dailyDigestMinute).toBe(30);
     appDb.close();
+  });
+});
+
+describe('Accurate pay-as-you-go pricing & Codex rollout delta accounting', () => {
+  it('avoids matching gemini as mini, applies >200k Gemini tiering, and bills Opus cache writes accurately', () => {
+    // Regression: "gemini-4-neon-xhigh" contains substring "mini" and previously hit $0.20/$0.05/$0.80
+    const gemStd = estimateModelCostUsd('gemini-4-neon-xhigh', 100_000, 10_000, 100_000, 0, {
+      singleCallContextTokens: 200_000,
+    });
+    // 0.1M * $2 + 0.1M * $0.20 + 0.01M * $12 = $0.20 + $0.02 + $0.12 = $0.34
+    expect(gemStd).toBeCloseTo(0.34, 6);
+
+    const gemLong = estimateModelCostUsd('gemini-4-neon-xhigh', 50_000, 10_000, 200_000, 0, {
+      singleCallContextTokens: 250_000,
+    });
+    // >200k tier: 0.05M * $4 + 0.20M * $0.40 + 0.01M * $18 = $0.20 + $0.08 + $0.18 = $0.46
+    expect(gemLong).toBeCloseTo(0.46, 6);
+
+    // Genuine mini / flash-lite / haiku still match the lite tier ($0.25 / $0.05 / $1.00)
+    expect(estimateModelCostUsd('gpt-4o-mini', 1_000_000, 1_000_000, 1_000_000)).toBeCloseTo(1.3, 6);
+    expect(estimateModelCostUsd('gemini-2.5-flash-lite', 1_000_000, 0, 0)).toBeCloseTo(0.25, 6);
+    expect(estimateModelCostUsd('claude-3-5-haiku', 1_000_000, 0, 0)).toBeCloseTo(0.25, 6);
+
+    // Claude Opus cache writes are billed at 1.25x ($6.25/1M), cache reads at $0.50/1M
+    const opus = estimateModelCostUsd('claude-opus-5-5', 100_000, 20_000, 1_000_000, 200_000);
+    // 0.1M * $5 + 0.2M * $6.25 + 1.0M * $0.50 + 0.02M * $25 = 0.50 + 1.25 + 0.50 + 0.50 = $2.75
+    expect(opus).toBeCloseTo(2.75, 6);
+
+    // Codex / GPT flagship standard tier ($2.50 / $0.25 / $15.00)
+    const codex = estimateModelCostUsd('gpt-6.2-astra', 100_000, 10_000, 900_000);
+    // 0.1M * $2.50 + 0.9M * $0.25 + 0.01M * $15 = 0.25 + 0.225 + 0.15 = $0.625
+    expect(codex).toBeCloseTo(0.625, 6);
+  });
+
+  it('parses Codex rollout incremental deltas without parent fork counter inheritance and matches across local & remote paths', async () => {
+    const tmpHome = makeTempHome();
+    const todayIso = new Date().toISOString();
+    const todayDate = toShanghaiDate(Date.now());
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 1. Forked Codex thread: threads.tokens_used inherited 8.546B from parent, but rollout burned only ~1.127M
+    const codexDir = path.join(tmpHome, '.codex');
+    const sessDir = path.join(codexDir, 'sessions', '2026', '12', '11');
+    fs.mkdirSync(sessDir, { recursive: true });
+    const forkedTid = '01a29999-0000-7000-8000-000000000001';
+    const bmxCodexTid = '01a29999-0000-7000-8000-000000000002';
+    const rolloutPath = path.join(sessDir, `rollout-fork-${forkedTid}.jsonl`);
+    fs.writeFileSync(
+      rolloutPath,
+      [
+        {
+          timestamp: todayIso,
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              total_token_usage: {
+                input_tokens: 8_500_000_000,
+                cached_input_tokens: 8_200_000_000,
+                cache_write_input_tokens: 0,
+                output_tokens: 45_614_801,
+                total_tokens: 8_545_614_801,
+              },
+              last_token_usage: {
+                input_tokens: 447_030,
+                cached_input_tokens: 420_000,
+                cache_write_input_tokens: 0,
+                output_tokens: 2_000,
+                total_tokens: 449_030,
+              },
+            },
+          },
+        },
+        // Duplicate rate-limit flush with identical total_token_usage -> delta must be 0
+        {
+          timestamp: todayIso,
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              total_token_usage: {
+                input_tokens: 8_500_000_000,
+                cached_input_tokens: 8_200_000_000,
+                cache_write_input_tokens: 0,
+                output_tokens: 45_614_801,
+                total_tokens: 8_545_614_801,
+              },
+              last_token_usage: {
+                input_tokens: 447_030,
+                cached_input_tokens: 420_000,
+                cache_write_input_tokens: 0,
+                output_tokens: 2_000,
+                total_tokens: 449_030,
+              },
+            },
+          },
+        },
+        // Second real step (+675,130 input incl. 650,000 cached, +3,000 output = +678,130 total)
+        {
+          timestamp: todayIso,
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              total_token_usage: {
+                input_tokens: 8_500_675_130,
+                cached_input_tokens: 8_200_650_000,
+                cache_write_input_tokens: 0,
+                output_tokens: 45_617_801,
+                total_tokens: 8_546_292_931,
+              },
+              last_token_usage: {
+                input_tokens: 675_130,
+                cached_input_tokens: 650_000,
+                cache_write_input_tokens: 0,
+                output_tokens: 3_000,
+                total_tokens: 678_130,
+              },
+            },
+          },
+        },
+      ]
+        .map((x) => JSON.stringify(x))
+        .join('\n') + '\n'
+    );
+
+    const parsedRollout = parseCodexRolloutDailyUsage(rolloutPath, 'gpt-6.2-astra');
+    expect(parsedRollout?.eventCount).toBe(2);
+    const rDay = parsedRollout?.days.get(todayDate);
+    expect(rDay?.totalTokens).toBe(1_127_160);
+    expect(rDay?.cacheReadTokens).toBe(1_070_000);
+    expect(rDay?.inputTokens).toBe(52_160);
+    expect(rDay?.outputTokens).toBe(5_000);
+    // Both steps > 272k ctx: 0.05216M * $5 + 1.07M * $0.50 + 0.005M * $22.50 = $0.9083
+    expect(rDay?.estimatedCostUsd).toBeCloseTo(0.9083, 3);
+
+    const stateDb = createDatabase(path.join(codexDir, 'state_5.sqlite'));
+    stateDb.db.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, name TEXT, title TEXT, preview TEXT, first_user_message TEXT,
+        cwd TEXT, model TEXT, reasoning_effort TEXT, tokens_used INTEGER,
+        rollout_path TEXT, source TEXT,
+        created_at INTEGER, updated_at INTEGER, updated_at_ms INTEGER, archived INTEGER DEFAULT 0
+      );
+    `);
+    stateDb.db
+      .prepare(`INSERT INTO threads VALUES (?, 'Forked Thread', 'Forked Thread', 'Check', 'Check', ?, 'gpt-6.2-astra', 'xhigh', 8546292931, ?, 'cli', ?, ?, ?, 0)`)
+      .run(forkedTid, tmpHome, rolloutPath, nowSec - 60, nowSec, Date.now());
+    // Second Codex thread spawned via Botmux (must be deduped in UsageService AND HistoryService)
+    stateDb.db
+      .prepare(`INSERT INTO threads VALUES (?, 'Botmux Spawned Codex', 'Botmux Spawned Codex', 'Ping', 'Ping', ?, 'gpt-6.2-sol', 'high', 5000000, '', 'cli', ?, ?, ?, 0)`)
+      .run(bmxCodexTid, tmpHome, nowSec - 60, nowSec, Date.now());
+    stateDb.close();
+
+    // 2. Botmux usage referencing bmxCodexTid + Opus cacheCreateTokens
+    const bmxDir = path.join(tmpHome, '.botmux', 'usage');
+    fs.mkdirSync(bmxDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(bmxDir, `usage-${todayDate}.jsonl`),
+      JSON.stringify({
+        ts: todayIso,
+        sessionId: 'bmx-opus-1',
+        cliSessionId: bmxCodexTid,
+        title: 'Botmux Opus Task',
+        model: 'claude-opus-5-5',
+        inputTokens: 100_000,
+        cacheCreateTokens: 200_000,
+        cacheReadTokens: 1_000_000,
+        outputTokens: 20_000,
+      }) + '\n'
+    );
+
+    // 3. Direct AGY Gemini call (>200k context)
+    const agyCid = '33333333-3333-4333-8333-333333333333';
+    const agyLogDir = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain', agyCid, '.system_generated', 'logs');
+    fs.mkdirSync(agyLogDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(agyLogDir, 'transcript.jsonl'),
+      [
+        { type: 'USER_INPUT', created_at: todayIso, content: 'Run long context analysis' },
+        {
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: todayIso,
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 50_000,
+          output_tokens: 10_000,
+          cache_read_tokens: 200_000,
+          content: 'Analysis done.',
+        },
+      ]
+        .map((x) => JSON.stringify(x))
+        .join('\n') + '\n'
+    );
+
+    // Expected total tokens: 1,127,160 (codex fork delta) + 1,320,000 (botmux opus) + 260,000 (agy) = 2,707,160
+    // Expected total cost: $0.9083 (codex) + $2.75 (botmux opus) + $0.46 (agy >200k) = $4.1183 (~$4.12)
+    const usage = new UsageService(tmpHome).getSummary({ forceRefresh: true });
+    expect(usage.todayTokens).toBe(2_707_160);
+    expect(usage.todayEstimatedCostUsd).toBeCloseTo(4.12, 2);
+    // Botmux cacheCreateTokens (200k) must NOT be counted as cacheReadTokens (1M)
+    const bmxRt = usage.byRuntime.find((r) => r.runtime === 'botmux');
+    expect(bmxRt?.cacheReadTokens).toBe(1_000_000);
+    expect(bmxRt?.inputTokens).toBe(300_000);
+
+    // Local HistoryService must match identically
+    const appDb = createDatabase(':memory:');
+    const histSvc = new HistoryService(appDb, tmpHome);
+    await histSvc.syncAll({ full: true, includeRemote: false, includeGit: false });
+    const ov = histSvc.getOverview({ range: '7d' });
+    expect(ov.summary.tokensTotal).toBe(2_707_160);
+    expect(ov.summary.estimatedCostUsd).toBeCloseTo(4.12, 2);
+    appDb.close();
+
+    // Remote Python collector script must also match identically
+    const pyScript = buildRemoteHistoryScript(0);
+    const pyRes = spawnSync('python3', ['-c', pyScript], {
+      env: { ...process.env, HOME: tmpHome, CODEX_HOME: codexDir },
+      encoding: 'utf8',
+    });
+    expect(pyRes.status).toBe(0);
+    const pyOut = pyRes.stdout.trim();
+    const pyText = pyOut.startsWith('GZIP:')
+      ? gunzipSync(Buffer.from(pyOut.slice(5).trim(), 'base64')).toString('utf8')
+      : pyOut;
+    const pyJson = JSON.parse(pyText) as {
+      ok: boolean;
+      sessionDays: Array<{ runtime: string; tokensTotal: number; estimatedCostUsd: number }>;
+    };
+    expect(pyJson.ok).toBe(true);
+    const pyTotalTok = pyJson.sessionDays.reduce((s, r) => s + r.tokensTotal, 0);
+    const pyTotalCost = pyJson.sessionDays.reduce((s, r) => s + r.estimatedCostUsd, 0);
+    expect(pyTotalTok).toBe(2_707_160);
+    expect(pyTotalCost).toBeCloseTo(4.1183, 3);
   });
 });

@@ -17,6 +17,7 @@ import type {
 import { openReadOnlySqlite, type AppDatabase } from '../db/database.js';
 import { runExecFile } from '../utils/exec.js';
 import type { RemoteHostService } from './remoteHostService.js';
+import { estimateModelCostUsd, parseCodexRolloutDailyUsage } from './usageService.js';
 
 const TZ = 'Asia/Shanghai';
 const SHANGHAI_OFFSET_MS = 8 * 3600_000;
@@ -64,42 +65,10 @@ function enumerateDates(startDate: string, endDate: string): string[] {
   return out;
 }
 
-function estimateCostUsd(
-  model: string,
-  inputTokens: number,
-  outputTokens: number,
-  cacheReadTokens: number
-): number {
-  const m = (model || '').toLowerCase();
-  let inRate = 2.5;
-  let outRate = 10.0;
-  let cacheRate = 0.25;
-  if (m.includes('flash-lite') || m.includes('flash_lite') || m.includes('mini') || m.includes('haiku')) {
-    inRate = 0.2;
-    outRate = 0.8;
-    cacheRate = 0.05;
-  } else if (m.includes('flash')) {
-    inRate = 0.5;
-    outRate = 2.0;
-    cacheRate = 0.1;
-  } else if (m.includes('xhigh') || m.includes('6.2') || m.includes('opus')) {
-    inRate = 5.0;
-    outRate = 20.0;
-    cacheRate = 0.5;
-  } else if (m.includes('gemini') || m.includes('neon') || m.includes('sonnet')) {
-    inRate = 2.0;
-    outRate = 12.0;
-    cacheRate = 0.2;
-  }
-  const usd =
-    (inputTokens * inRate + outputTokens * outRate + cacheReadTokens * cacheRate) / 1_000_000;
-  return Math.round(usd * 1000) / 1000;
-}
-
 function estimateBlendedCostUsd(model: string, totalTokens: number): number {
   if (!Number.isFinite(totalTokens) || totalTokens <= 0) return 0;
-  // Approximate typical coding-agent mix when only aggregate totalTokens is recorded (75% cache, 20% input, 5% output)
-  return estimateCostUsd(model, totalTokens * 0.2, totalTokens * 0.05, totalTokens * 0.75);
+  // Empirically calibrated coding-agent cache mix when only aggregate totalTokens is available (96% cache, 3% input, 1% output)
+  return estimateModelCostUsd(model, totalTokens * 0.03, totalTokens * 0.01, totalTokens * 0.96);
 }
 
 function cleanText(raw: unknown, maxLen = 200): string {
@@ -305,23 +274,129 @@ def clean(raw, n=200):
     s = re.sub(r"\s+", " ", s).strip()
     return s[:n]
 
-def est_cost(model, inp, outp, cache):
+MINI_RE = re.compile(r"(?:^|[^a-z])mini(?:$|[^a-z])")
+
+def est_cost(model, inp, outp, cache, cw=0.0, single_call_ctx=0):
     m = (model or "").lower()
-    ir, or_, cr = 2.5, 10.0, 0.25
-    if any(k in m for k in ("flash-lite", "flash_lite", "mini", "haiku")):
-        ir, or_, cr = 0.2, 0.8, 0.05
+    ir = 5.0 if single_call_ctx > 272000 else 2.5
+    cwr = ir
+    cr = 0.5 if single_call_ctx > 272000 else 0.25
+    or_ = 22.5 if single_call_ctx > 272000 else 15.0
+    if "flash-lite" in m or "flash_lite" in m or MINI_RE.search(m) or "haiku" in m:
+        ir, cwr, cr, or_ = 0.25, 0.3125, 0.05, 1.0
     elif "flash" in m:
-        ir, or_, cr = 0.5, 2.0, 0.1
-    elif any(k in m for k in ("xhigh", "6.2", "opus")):
-        ir, or_, cr = 5.0, 20.0, 0.5
-    elif any(k in m for k in ("gemini", "neon", "sonnet")):
-        ir, or_, cr = 2.0, 12.0, 0.2
-    return round((inp * ir + outp * or_ + cache * cr) / 1000000.0, 4)
+        ir, cwr, cr, or_ = 0.5, 0.625, 0.1, 2.0
+    elif "opus" in m:
+        ir, cwr, cr, or_ = 5.0, 6.25, 0.5, 25.0
+    elif "sonnet" in m:
+        ir, cwr, cr, or_ = 3.0, 3.75, 0.3, 15.0
+    elif any(k in m for k in ("gemini", "neon", "antigravity")):
+        if single_call_ctx > 200000:
+            ir, cwr, cr, or_ = 4.0, 4.0, 0.4, 18.0
+        else:
+            ir, cwr, cr, or_ = 2.0, 2.0, 0.2, 12.0
+    usd = (max(0.0, inp) * ir + max(0.0, cw) * cwr + max(0.0, cache) * cr + max(0.0, outp) * or_) / 1000000.0
+    return usd if usd > 0 else 0.0
 
 def est_blended(model, total):
     if not total or total <= 0:
         return 0.0
-    return est_cost(model, total * 0.2, total * 0.05, total * 0.75)
+    return est_cost(model, total * 0.03, total * 0.01, total * 0.96)
+
+def parse_codex_rollout_daily(rp, model, max_bytes=100000000):
+    if not rp or not os.path.isfile(rp):
+        return None
+    try:
+        st = os.stat(rp)
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            return None
+        if SINCE_TS > 0 and st.st_mtime < SINCE_TS:
+            return ({}, -1)
+    except Exception:
+        return None
+    days = {}
+    ev_cnt = 0
+    prev = None
+    try:
+        with open(rp, "rb") as f:
+            for raw_ln in f:
+                if b'"token_count"' not in raw_ln:
+                    continue
+                try:
+                    o = json.loads(raw_ln.decode("utf-8", "replace"))
+                except Exception:
+                    continue
+                pl = o.get("payload")
+                if not isinstance(pl, dict) or pl.get("type") != "token_count":
+                    continue
+                info = pl.get("info")
+                if not isinstance(info, dict):
+                    continue
+                cur_r = info.get("total_token_usage")
+                last_r = info.get("last_token_usage")
+                if not cur_r and not last_r:
+                    continue
+                cur = (
+                    max(0, int(cur_r.get("input_tokens") or 0)),
+                    max(0, int(cur_r.get("cached_input_tokens") or 0)),
+                    max(0, int(cur_r.get("cache_write_input_tokens") or 0)),
+                    max(0, int(cur_r.get("output_tokens") or 0)),
+                ) if isinstance(cur_r, dict) else None
+                last = (
+                    max(0, int(last_r.get("input_tokens") or 0)),
+                    max(0, int(last_r.get("cached_input_tokens") or 0)),
+                    max(0, int(last_r.get("cache_write_input_tokens") or 0)),
+                    max(0, int(last_r.get("output_tokens") or 0)),
+                ) if isinstance(last_r, dict) else None
+                d_in = d_cr = d_cw = d_out = 0
+                if prev is None:
+                    if last and (last[0] + last[3]) > 0:
+                        d_in, d_cr, d_cw, d_out = last
+                    elif cur and (cur[0] + cur[3]) > 0:
+                        d_in, d_cr, d_cw, d_out = cur
+                    if cur is not None:
+                        prev = cur
+                elif cur is not None:
+                    if cur == prev:
+                        continue
+                    if cur[0] >= prev[0] and cur[3] >= prev[3]:
+                        d_in = cur[0] - prev[0]
+                        d_cr = max(0, cur[1] - prev[1])
+                        d_cw = max(0, cur[2] - prev[2])
+                        d_out = cur[3] - prev[3]
+                    elif last and (last[0] + last[3]) > 0:
+                        d_in, d_cr, d_cw, d_out = last
+                    else:
+                        d_in, d_cr, d_cw, d_out = cur
+                    prev = cur
+                elif last is not None:
+                    d_in, d_cr, d_cw, d_out = last
+                d_cr_c = min(d_cr, d_in)
+                d_cw_c = min(d_cw, max(0, d_in - d_cr_c))
+                d_unc = max(0, d_in - d_cr_c - d_cw_c)
+                d_tot = d_unc + d_cw_c + d_cr_c + d_out
+                if d_tot <= 0:
+                    continue
+                ts = parse_ts(o.get("timestamp")) or st.st_mtime
+                if ts < HARD_MIN_TS:
+                    continue
+                d = sh_date(ts)
+                if not d:
+                    continue
+                step_ctx = last[0] if (last and last[0] > 0 and (last[0] + last[3]) <= d_tot * 1.1) else d_in
+                step_cost = est_cost(model, d_unc, d_out, d_cr_c, d_cw_c, step_ctx)
+                ev_cnt += 1
+                rec = days.get(d)
+                if rec is None:
+                    days[d] = [d_tot, step_cost, ts]
+                else:
+                    rec[0] += d_tot
+                    rec[1] += step_cost
+                    if ts > rec[2]:
+                        rec[2] = ts
+    except Exception:
+        return None
+    return (days, ev_cnt)
 
 def open_ro(db_path):
     if not os.path.exists(db_path):
@@ -425,10 +500,11 @@ if os.path.isdir(bmx_dir):
                         continue
                     sid = str(o.get("sessionId") or o.get("session_id") or cid or "botmux")
                     mdl = str(o.get("model") or "botmux")
-                    inp = int(o.get("inputTokens") or o.get("input_tokens") or 0) + int(o.get("cacheCreateTokens") or o.get("cache_create_tokens") or 0)
+                    raw_inp = int(o.get("inputTokens") or o.get("input_tokens") or 0)
+                    cw = int(o.get("cacheCreateTokens") or o.get("cache_create_tokens") or 0)
                     outp = int(o.get("outputTokens") or o.get("output_tokens") or 0)
                     cache = int(o.get("cacheReadTokens") or o.get("cache_read_tokens") or 0)
-                    tot = int(o.get("totalTokens") or o.get("total_tokens") or (inp + outp + cache))
+                    tot = int(o.get("totalTokens") or o.get("total_tokens") or (raw_inp + cw + outp + cache))
                     ttl = clean(o.get("title") or sid, 120) or sid
                     b = get_bucket(d, "botmux", sid, ttl, norm_ws(o.get("workingDir") or o.get("cwd") or o.get("workspace")), mdl)
                     prev_t = bmx_last_ts.get((d, sid))
@@ -437,7 +513,7 @@ if os.path.isdir(bmx_dir):
                         add_hour(d, "botmux", sh_hour(ts), 1)
                     bmx_last_ts[(d, sid)] = max(prev_t or 0.0, ts)
                     b["tokensTotal"] += tot
-                    b["estimatedCostUsd"] = round(b["estimatedCostUsd"] + est_cost(mdl, inp, outp, cache), 4)
+                    b["estimatedCostUsd"] += est_cost(mdl, raw_inp, outp, cache, cw)
                     dur = int(o.get("durationMs") or o.get("duration_ms") or 0)
                     if dur > 0:
                         b["durationMs"] += dur
@@ -537,7 +613,7 @@ if os.path.isdir(agy_brain):
                         if not since_date or d >= since_date:
                             b = get_bucket(d, "agy", cid, base_title or first_user_title or cid, ws, model)
                             b["tokensTotal"] += tot
-                            b["estimatedCostUsd"] = round(b["estimatedCostUsd"] + est_cost(model, inp, outp, cache), 4)
+                            b["estimatedCostUsd"] += est_cost(model, inp, outp, cache, 0.0, inp + cache)
                             if ts > b["lastTs"]:
                                 b["lastTs"] = ts
                             if has_real_txt:
@@ -586,7 +662,7 @@ if state_dbs:
     try:
         if cconn:
             cols = {r[1] for r in cconn.execute("PRAGMA table_info(threads)")}
-            sel = [c for c in ("id", "name", "title", "preview", "first_user_message", "cwd", "model", "reasoning_effort", "tokens_used", "created_at", "updated_at", "updated_at_ms", "archived") if c in cols]
+            sel = [c for c in ("id", "name", "title", "preview", "first_user_message", "cwd", "model", "reasoning_effort", "tokens_used", "rollout_path", "source", "created_at", "updated_at", "updated_at_ms", "archived") if c in cols]
             where_sql = "WHERE COALESCE(archived, 0) = 0" if "archived" in cols else ""
             threads = {}
             for r in cconn.execute(f"SELECT {', '.join(sel)} FROM threads {where_sql}"):
@@ -626,10 +702,25 @@ if state_dbs:
                     mdl = f"{rd['model']} ({rd['reasoning_effort']})"
                 total_tok = int(rd.get("tokens_used") or 0)
                 first_prompt = clean(rd.get("first_user_message") or rd.get("preview") or "", 180) or None
+                src_str = str(rd.get("source") or "").lower()
+                is_subagent = "subagent" in src_str
+                uts = parse_ts(rd.get("updated_at_ms") or rd.get("updated_at") or rd.get("created_at"))
+                raw_rp = str(rd.get("rollout_path") or "").strip()
+                rp = raw_rp if (not raw_rp or os.path.isabs(raw_rp)) else os.path.join(codex_home, raw_rp)
+                should_scan_rp = bool(rp) and (
+                    SINCE_TS > 0
+                    or total_tok >= 50000000
+                    or (uts is not None and uts >= NOW - 60 * 86400)
+                )
+                rollout_res = parse_codex_rollout_daily(rp, mdl) if should_scan_rp else None
+                if rollout_res is not None and rollout_res[1] == -1:
+                    continue
+                rollout_days = rollout_res[0] if (rollout_res and rollout_res[1] > 0) else None
+
                 tlist = turns_by_tid.get(tid)
+                day_stats = {}
+                total_turns = 0
                 if tlist:
-                    day_stats = {}
-                    total_turns = 0
                     for d, st_v, ts, dur in tlist:
                         if st_v not in ("completed", "failed", "interrupted"):
                             continue
@@ -643,37 +734,78 @@ if state_dbs:
                         if ts > ds[3]:
                             ds[3] = ts
                         total_turns += 1
-                    if total_turns > 0:
-                        for d, (comp, fail, dur, lts, hrs) in day_stats.items():
-                            if since_date and d < since_date:
-                                continue
-                            share = (comp + fail) / float(total_turns)
-                            dtok = int(round(total_tok * share))
-                            b = get_bucket(d, "codex", tid, ttl, ws, mdl)
+
+                if rollout_days:
+                    all_dates = set(day_stats.keys()) | set(rollout_days.keys())
+                    for d in all_dates:
+                        if since_date and d < since_date:
+                            continue
+                        ds = day_stats.get(d)
+                        rday = rollout_days.get(d)
+                        if not ds and (not rday or rday[0] <= 0):
+                            continue
+                        b = get_bucket(d, "codex", tid, ttl, ws, mdl)
+                        if ds:
+                            comp, fail, dur, lts, hrs = ds
                             b["turnsCompleted"] += comp
                             b["turnsFailed"] += fail
-                            b["tokensTotal"] += dtok
-                            b["estimatedCostUsd"] = round(b["estimatedCostUsd"] + est_blended(mdl, dtok), 4)
                             b["durationMs"] += dur
-                            if not b["samplePrompt"] and first_prompt:
-                                b["samplePrompt"] = first_prompt
                             if lts > b["lastTs"]:
                                 b["lastTs"] = lts
                             for h in hrs:
                                 add_hour(d, "codex", h, 1)
+                        elif rday and rday[0] > 0:
+                            b["turnsCompleted"] = max(b["turnsCompleted"], 1)
+                            if rday[2] > 0:
+                                add_hour(d, "codex", sh_hour(rday[2]), 1)
+                        if rday:
+                            b["tokensTotal"] += int(rday[0])
+                            b["estimatedCostUsd"] += float(rday[1])
+                            if rday[2] > b["lastTs"]:
+                                b["lastTs"] = rday[2]
+                        if not b["samplePrompt"] and first_prompt:
+                            b["samplePrompt"] = first_prompt
+                    continue
+
+                # Guard against parent counter inheritance on forked/subagent threads when rollout is absent or empty
+                eff_total_tok = total_tok
+                if (
+                    (is_subagent and total_tok > 100000000)
+                    or (rollout_res is not None and rollout_res[1] == 0 and total_tok > 100000000)
+                    or (total_tok / float(max(1, total_turns)) > 250000000)
+                ):
+                    eff_total_tok = 0
+
+                if total_turns > 0:
+                    for d, (comp, fail, dur, lts, hrs) in day_stats.items():
+                        if since_date and d < since_date:
+                            continue
+                        share = (comp + fail) / float(total_turns)
+                        dtok = int(round(eff_total_tok * share))
+                        b = get_bucket(d, "codex", tid, ttl, ws, mdl)
+                        b["turnsCompleted"] += comp
+                        b["turnsFailed"] += fail
+                        b["tokensTotal"] += dtok
+                        b["estimatedCostUsd"] += est_blended(mdl, dtok)
+                        b["durationMs"] += dur
+                        if not b["samplePrompt"] and first_prompt:
+                            b["samplePrompt"] = first_prompt
+                        if lts > b["lastTs"]:
+                            b["lastTs"] = lts
+                        for h in hrs:
+                            add_hour(d, "codex", h, 1)
                 else:
-                    uts = parse_ts(rd.get("updated_at_ms") or rd.get("updated_at") or rd.get("created_at"))
                     if not uts or uts < HARD_MIN_TS:
                         continue
                     d = sh_date(uts)
                     if not d or (since_date and d < since_date):
                         continue
-                    if total_tok <= 0 and not first_prompt:
+                    if eff_total_tok <= 0 and not first_prompt:
                         continue
                     b = get_bucket(d, "codex", tid, ttl, ws, mdl)
                     b["turnsCompleted"] += 1
-                    b["tokensTotal"] += total_tok
-                    b["estimatedCostUsd"] = round(b["estimatedCostUsd"] + est_blended(mdl, total_tok), 4)
+                    b["tokensTotal"] += eff_total_tok
+                    b["estimatedCostUsd"] += est_blended(mdl, eff_total_tok)
                     b["samplePrompt"] = first_prompt
                     b["lastTs"] = max(b["lastTs"], uts)
                     add_hour(d, "codex", sh_hour(uts), 1)
@@ -772,14 +904,15 @@ if os.path.isdir(claude_dir):
                             add_hour(d, "claude", sh_hour(ts), 1)
                     elif ot == "assistant":
                         u = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
-                        inp = int(u.get("input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+                        raw_inp = int(u.get("input_tokens") or 0)
+                        cw = int(u.get("cache_creation_input_tokens") or 0)
                         outp = int(u.get("output_tokens") or 0)
                         cache = int(u.get("cache_read_input_tokens") or 0)
-                        tot = inp + outp + cache
+                        tot = raw_inp + cw + outp + cache
                         if not since_date or d >= since_date:
                             b = get_bucket(d, "claude", sid, first_user or sid, ws, model)
                             b["tokensTotal"] += tot
-                            b["estimatedCostUsd"] = round(b["estimatedCostUsd"] + est_cost(model, inp, outp, cache), 4)
+                            b["estimatedCostUsd"] += est_cost(model, raw_inp, outp, cache, cw)
                             b["lastTs"] = max(b["lastTs"], ts)
                             if joined:
                                 b["lastConclusion"] = joined
@@ -1220,12 +1353,11 @@ export class HistoryService {
               if (!d || (sinceDate && d < sinceDate)) continue;
               const sid = String(o.sessionId ?? o.session_id ?? cliId ?? 'botmux');
               const model = String(o.model ?? 'botmux');
-              const inp =
-                (Number(o.inputTokens ?? o.input_tokens ?? 0) || 0) +
-                (Number(o.cacheCreateTokens ?? o.cache_create_tokens ?? 0) || 0);
+              const rawInp = Number(o.inputTokens ?? o.input_tokens ?? 0) || 0;
+              const cw = Number(o.cacheCreateTokens ?? o.cache_create_tokens ?? 0) || 0;
               const outp = Number(o.outputTokens ?? o.output_tokens ?? 0) || 0;
               const cache = Number(o.cacheReadTokens ?? o.cache_read_tokens ?? 0) || 0;
-              const tot = Number(o.totalTokens ?? o.total_tokens ?? inp + outp + cache) || 0;
+              const tot = Number(o.totalTokens ?? o.total_tokens ?? rawInp + cw + outp + cache) || 0;
               const ttl = cleanText(o.title ?? sid, 120) || sid;
               const ws = normalizeWorkspaceUri(String(o.workingDir ?? o.cwd ?? o.workspace ?? ''));
               const b = getBucket(d, 'botmux', sid, ttl, ws, model);
@@ -1237,9 +1369,7 @@ export class HistoryService {
               }
               botmuxLastTs.set(bKey, Math.max(prevTs ?? 0, tsMs));
               b.tokensTotal += tot;
-              b.estimatedCostUsd =
-                Math.round((b.estimatedCostUsd + estimateCostUsd(model, inp, outp, cache)) * 10000) /
-                10000;
+              b.estimatedCostUsd += estimateModelCostUsd(model, rawInp, outp, cache, cw);
               const dur = Number(o.durationMs ?? o.duration_ms ?? 0) || 0;
               if (dur > 0 && dur < 12 * 3600_000) b.durationMs += dur;
               if (tsMs > b.lastTsMs) {
@@ -1383,9 +1513,9 @@ export class HistoryService {
                 if (!sinceDate || d >= sinceDate) {
                   const b = getBucket(d, 'agy', cid, baseTitle || firstUserTitle || cid, ws, model);
                   b.tokensTotal += tot;
-                  b.estimatedCostUsd =
-                    Math.round((b.estimatedCostUsd + estimateCostUsd(model, inp, outp, cache)) * 10000) /
-                    10000;
+                  b.estimatedCostUsd += estimateModelCostUsd(model, inp, outp, cache, 0, {
+                    singleCallContextTokens: inp + cache,
+                  });
                   if (tsMs > b.lastTsMs) {
                     b.lastTsMs = tsMs;
                     b.lastActivityAt = new Date(tsMs).toISOString();
@@ -1474,6 +1604,8 @@ export class HistoryService {
           'model',
           'reasoning_effort',
           'tokens_used',
+          'rollout_path',
+          'source',
           'created_at',
           'updated_at',
           'updated_at_ms',
@@ -1545,14 +1677,25 @@ export class HistoryService {
             rawPrompt && !INJECTED_CODEX_USER_RE.test(rawPrompt)
               ? cleanText(rawPrompt, 180) || null
               : null;
+          const isSubagent = String(r.source ?? '')
+            .toLowerCase()
+            .includes('subagent');
+          const rawRp = typeof r.rollout_path === 'string' ? r.rollout_path.trim() : '';
+          const resolvedRp = rawRp
+            ? path.isAbsolute(rawRp)
+              ? rawRp
+              : path.join(codexDir, rawRp)
+            : '';
+          const rollout = resolvedRp ? parseCodexRolloutDailyUsage(resolvedRp, model) : null;
+          const rolloutDays = rollout && rollout.eventCount > 0 ? rollout.days : null;
 
           const tlist = turnsByTid.get(tid);
+          const perDay = new Map<
+            string,
+            { comp: number; fail: number; dur: number; lastTs: number; hours: number[] }
+          >();
+          let totalTurns = 0;
           if (tlist && tlist.length > 0) {
-            const perDay = new Map<
-              string,
-              { comp: number; fail: number; dur: number; lastTs: number; hours: number[] }
-            >();
-            let totalTurns = 0;
             for (const t of tlist) {
               if (t.status !== 'completed' && t.status !== 'failed' && t.status !== 'interrupted') {
                 continue;
@@ -1572,38 +1715,77 @@ export class HistoryService {
               if (t.tsMs > ds.lastTs) ds.lastTs = t.tsMs;
               totalTurns += 1;
             }
-            if (totalTurns > 0) {
-              for (const [d, ds] of perDay) {
-                if (sinceDate && d < sinceDate) continue;
-                const dtok = Math.round((totalTok * (ds.comp + ds.fail)) / totalTurns);
-                const b = getBucket(d, 'codex', tid, title, ws, model);
+          }
+
+          if (rolloutDays) {
+            const allDates = new Set<string>([...perDay.keys(), ...rolloutDays.keys()]);
+            for (const d of allDates) {
+              if (sinceDate && d < sinceDate) continue;
+              const ds = perDay.get(d);
+              const rday = rolloutDays.get(d);
+              if (!ds && (!rday || rday.totalTokens <= 0)) continue;
+              const b = getBucket(d, 'codex', tid, title, ws, model);
+              if (ds) {
                 b.turnsCompleted += ds.comp;
                 b.turnsFailed += ds.fail;
-                b.tokensTotal += dtok;
-                b.estimatedCostUsd =
-                  Math.round((b.estimatedCostUsd + estimateBlendedCostUsd(model, dtok)) * 10000) /
-                  10000;
                 b.durationMs += ds.dur;
-                if (!b.samplePrompt && firstPrompt) b.samplePrompt = firstPrompt;
                 if (ds.lastTs > b.lastTsMs) {
                   b.lastTsMs = ds.lastTs;
                   b.lastActivityAt = new Date(ds.lastTs).toISOString();
                 }
                 for (const h of ds.hours) addHour(d, 'codex', h, 1);
+              } else if (rday && rday.totalTokens > 0) {
+                b.turnsCompleted = Math.max(b.turnsCompleted, 1);
+                if (rday.lastTsMs > 0) addHour(d, 'codex', toShanghaiHour(rday.lastTsMs), 1);
               }
+              if (rday) {
+                b.tokensTotal += rday.totalTokens;
+                b.estimatedCostUsd += rday.estimatedCostUsd;
+                if (rday.lastTsMs > b.lastTsMs) {
+                  b.lastTsMs = rday.lastTsMs;
+                  b.lastActivityAt = new Date(rday.lastTsMs).toISOString();
+                }
+              }
+              if (!b.samplePrompt && firstPrompt) b.samplePrompt = firstPrompt;
+            }
+            continue;
+          }
+
+          // Guard against inherited parent token counters on forked/subagent threads without a rollout
+          const effectiveTotalTok =
+            (isSubagent && totalTok > 100_000_000) ||
+            (rollout && rollout.eventCount === 0 && totalTok > 100_000_000) ||
+            totalTok / Math.max(1, totalTurns) > 250_000_000
+              ? 0
+              : totalTok;
+
+          if (totalTurns > 0) {
+            for (const [d, ds] of perDay) {
+              if (sinceDate && d < sinceDate) continue;
+              const dtok = Math.round((effectiveTotalTok * (ds.comp + ds.fail)) / totalTurns);
+              const b = getBucket(d, 'codex', tid, title, ws, model);
+              b.turnsCompleted += ds.comp;
+              b.turnsFailed += ds.fail;
+              b.tokensTotal += dtok;
+              b.estimatedCostUsd += estimateBlendedCostUsd(model, dtok);
+              b.durationMs += ds.dur;
+              if (!b.samplePrompt && firstPrompt) b.samplePrompt = firstPrompt;
+              if (ds.lastTs > b.lastTsMs) {
+                b.lastTsMs = ds.lastTs;
+                b.lastActivityAt = new Date(ds.lastTs).toISOString();
+              }
+              for (const h of ds.hours) addHour(d, 'codex', h, 1);
             }
           } else {
             const rawU = Number(r.updated_at_ms || 0) || Number(r.updated_at || r.created_at || 0) * 1000;
             if (!rawU || rawU < hardMinMs) continue;
             const d = toShanghaiDate(rawU);
             if (!d || (sinceDate && d < sinceDate)) continue;
-            if (totalTok <= 0 && !firstPrompt) continue;
+            if (effectiveTotalTok <= 0 && !firstPrompt) continue;
             const b = getBucket(d, 'codex', tid, title, ws, model);
             b.turnsCompleted += 1;
-            b.tokensTotal += totalTok;
-            b.estimatedCostUsd =
-              Math.round((b.estimatedCostUsd + estimateBlendedCostUsd(model, totalTok)) * 10000) /
-              10000;
+            b.tokensTotal += effectiveTotalTok;
+            b.estimatedCostUsd += estimateBlendedCostUsd(model, effectiveTotalTok);
             b.samplePrompt = firstPrompt;
             if (rawU > b.lastTsMs) {
               b.lastTsMs = rawU;
@@ -1724,18 +1906,15 @@ export class HistoryService {
                   }
                 } else if (o.type === 'assistant') {
                   const u = msg?.usage;
-                  const inp =
-                    (Number(u?.input_tokens ?? 0) || 0) +
-                    (Number(u?.cache_creation_input_tokens ?? 0) || 0);
+                  const rawInp = Number(u?.input_tokens ?? 0) || 0;
+                  const cw = Number(u?.cache_creation_input_tokens ?? 0) || 0;
                   const outp = Number(u?.output_tokens ?? 0) || 0;
                   const cache = Number(u?.cache_read_input_tokens ?? 0) || 0;
-                  const tot = inp + outp + cache;
+                  const tot = rawInp + cw + outp + cache;
                   if (!sinceDate || d >= sinceDate) {
                     const b = getBucket(d, 'claude', sid, firstUser || sid, ws, model);
                     b.tokensTotal += tot;
-                    b.estimatedCostUsd =
-                      Math.round((b.estimatedCostUsd + estimateCostUsd(model, inp, outp, cache)) * 10000) /
-                      10000;
+                    b.estimatedCostUsd += estimateModelCostUsd(model, rawInp, outp, cache, cw);
                     if (tsMs > b.lastTsMs) {
                       b.lastTsMs = tsMs;
                       b.lastActivityAt = new Date(tsMs).toISOString();
@@ -1779,7 +1958,7 @@ export class HistoryService {
         turnsCompleted: b.turnsCompleted,
         turnsFailed: b.turnsFailed,
         tokensTotal: b.tokensTotal,
-        estimatedCostUsd: b.estimatedCostUsd,
+        estimatedCostUsd: Math.round(b.estimatedCostUsd * 10000) / 10000,
         durationMs: b.durationMs,
         samplePrompt: b.samplePrompt,
         lastConclusion: b.lastConclusion,

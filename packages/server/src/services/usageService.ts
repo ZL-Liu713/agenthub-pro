@@ -28,37 +28,288 @@ function formatShanghaiDate(tsMs: number): string {
   return `${y}-${m}-${day}`;
 }
 
-/** Reference cost estimation in USD (per 1M tokens) — clearly labeled as estimate in UI. */
-function estimateCostUsd(
+const MINI_MODEL_RE = /(?:^|[^a-z])mini(?:$|[^a-z])/;
+const MAX_CODEX_ROLLOUT_BYTES = 100_000_000;
+
+export interface CodexRolloutDayUsage {
+  date: string;
+  inputTokens: number;
+  cacheWriteTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  events: number;
+  lastTsMs: number;
+  estimatedCostUsd: number;
+}
+
+export interface CodexRolloutParseResult {
+  days: Map<string, CodexRolloutDayUsage>;
+  eventCount: number;
+}
+
+/**
+ * Reference pay-as-you-go API cost estimation in USD (per 1M tokens).
+ * Keeps full floating-point precision so callers accumulate cleanly before rounding on display.
+ */
+export function estimateModelCostUsd(
   model: string,
   inputTokens: number,
   outputTokens: number,
-  cacheReadTokens: number
+  cacheReadTokens: number,
+  cacheWriteTokens = 0,
+  options?: { singleCallContextTokens?: number }
 ): number {
-  const m = model.toLowerCase();
-  let inRate = 2.5;
-  let outRate = 10.0;
-  let cacheRate = 0.25;
-  if (m.includes('flash-lite') || m.includes('flash_lite') || m.includes('mini')) {
-    inRate = 0.2;
-    outRate = 0.8;
-    cacheRate = 0.05;
+  const m = (model || '').toLowerCase();
+  const singleCtx = options?.singleCallContextTokens ?? 0;
+
+  // Default flagship coding-model tier (Codex / GPT-5 / GPT-6.2 / o3)
+  let inRate = singleCtx > 272_000 ? 5.0 : 2.5;
+  let cwRate = inRate;
+  let crRate = singleCtx > 272_000 ? 0.5 : 0.25;
+  let outRate = singleCtx > 272_000 ? 22.5 : 15.0;
+
+  if (
+    m.includes('flash-lite') ||
+    m.includes('flash_lite') ||
+    MINI_MODEL_RE.test(m) ||
+    m.includes('haiku')
+  ) {
+    inRate = 0.25;
+    cwRate = 0.3125;
+    crRate = 0.05;
+    outRate = 1.0;
   } else if (m.includes('flash')) {
     inRate = 0.5;
+    cwRate = 0.625;
+    crRate = 0.1;
     outRate = 2.0;
-    cacheRate = 0.1;
-  } else if (m.includes('xhigh') || m.includes('6.2') || m.includes('opus')) {
+  } else if (m.includes('opus')) {
     inRate = 5.0;
-    outRate = 20.0;
-    cacheRate = 0.5;
-  } else if (m.includes('gemini') || m.includes('neon')) {
-    inRate = 2.0;
-    outRate = 12.0;
-    cacheRate = 0.2;
+    cwRate = 6.25;
+    crRate = 0.5;
+    outRate = 25.0;
+  } else if (m.includes('sonnet')) {
+    inRate = 3.0;
+    cwRate = 3.75;
+    crRate = 0.3;
+    outRate = 15.0;
+  } else if (m.includes('gemini') || m.includes('neon') || m.includes('antigravity')) {
+    if (singleCtx > 200_000) {
+      inRate = 4.0;
+      cwRate = 4.0;
+      crRate = 0.4;
+      outRate = 18.0;
+    } else {
+      inRate = 2.0;
+      cwRate = 2.0;
+      crRate = 0.2;
+      outRate = 12.0;
+    }
   }
+
   const usd =
-    (inputTokens * inRate + outputTokens * outRate + cacheReadTokens * cacheRate) / 1_000_000;
-  return Math.round(usd * 1000) / 1000;
+    (Math.max(0, inputTokens) * inRate +
+      Math.max(0, cacheWriteTokens) * cwRate +
+      Math.max(0, cacheReadTokens) * crRate +
+      Math.max(0, outputTokens) * outRate) /
+    1_000_000;
+  return Number.isFinite(usd) && usd > 0 ? usd : 0;
+}
+
+/**
+ * Parse incremental per-Shanghai-day token & cost deltas from a Codex rollout JSONL file.
+ * Uses `last_token_usage` on the first `token_count` event to eliminate parent counter inheritance
+ * on forked/subagent threads, then diffs `total_token_usage` on subsequent events.
+ */
+export function parseCodexRolloutDailyUsage(
+  rolloutPath: string,
+  model: string,
+  maxBytes = MAX_CODEX_ROLLOUT_BYTES
+): CodexRolloutParseResult | null {
+  if (!rolloutPath) return null;
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(rolloutPath);
+  } catch {
+    return null;
+  }
+  if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return null;
+
+  let content: string;
+  try {
+    content = fs.readFileSync(rolloutPath, 'utf8');
+  } catch {
+    return null;
+  }
+
+  const days = new Map<string, CodexRolloutDayUsage>();
+  let eventCount = 0;
+  let prevTotal: { inT: number; crT: number; cwT: number; outT: number } | null = null;
+
+  for (const line of content.split('\n')) {
+    if (!line || !line.includes('"token_count"')) continue;
+    try {
+      const obj = JSON.parse(line) as {
+        timestamp?: string;
+        payload?: {
+          type?: string;
+          info?: {
+            total_token_usage?: {
+              input_tokens?: number;
+              cached_input_tokens?: number;
+              cache_write_input_tokens?: number;
+              output_tokens?: number;
+              total_tokens?: number;
+            };
+            last_token_usage?: {
+              input_tokens?: number;
+              cached_input_tokens?: number;
+              cache_write_input_tokens?: number;
+              output_tokens?: number;
+              total_tokens?: number;
+            };
+          } | null;
+        };
+      };
+      if (obj.payload?.type !== 'token_count') continue;
+      const info = obj.payload.info;
+      if (!info) continue;
+      const curRaw = info.total_token_usage;
+      const lastRaw = info.last_token_usage;
+      if (!curRaw && !lastRaw) continue;
+
+      const cur = curRaw
+        ? {
+            inT: Math.max(0, Number(curRaw.input_tokens ?? 0) || 0),
+            crT: Math.max(0, Number(curRaw.cached_input_tokens ?? 0) || 0),
+            cwT: Math.max(0, Number(curRaw.cache_write_input_tokens ?? 0) || 0),
+            outT: Math.max(0, Number(curRaw.output_tokens ?? 0) || 0),
+          }
+        : null;
+      const last = lastRaw
+        ? {
+            inT: Math.max(0, Number(lastRaw.input_tokens ?? 0) || 0),
+            crT: Math.max(0, Number(lastRaw.cached_input_tokens ?? 0) || 0),
+            cwT: Math.max(0, Number(lastRaw.cache_write_input_tokens ?? 0) || 0),
+            outT: Math.max(0, Number(lastRaw.output_tokens ?? 0) || 0),
+          }
+        : null;
+
+      let dIn = 0;
+      let dCr = 0;
+      let dCw = 0;
+      let dOut = 0;
+
+      if (!prevTotal) {
+        if (last && last.inT + last.outT > 0) {
+          dIn = last.inT;
+          dCr = last.crT;
+          dCw = last.cwT;
+          dOut = last.outT;
+        } else if (cur && cur.inT + cur.outT > 0) {
+          dIn = cur.inT;
+          dCr = cur.crT;
+          dCw = cur.cwT;
+          dOut = cur.outT;
+        }
+        if (cur) prevTotal = cur;
+      } else if (cur) {
+        if (
+          cur.inT === prevTotal.inT &&
+          cur.crT === prevTotal.crT &&
+          cur.cwT === prevTotal.cwT &&
+          cur.outT === prevTotal.outT
+        ) {
+          continue;
+        }
+        if (cur.inT >= prevTotal.inT && cur.outT >= prevTotal.outT) {
+          dIn = cur.inT - prevTotal.inT;
+          dCr = Math.max(0, cur.crT - prevTotal.crT);
+          dCw = Math.max(0, cur.cwT - prevTotal.cwT);
+          dOut = cur.outT - prevTotal.outT;
+        } else if (last && last.inT + last.outT > 0) {
+          dIn = last.inT;
+          dCr = last.crT;
+          dCw = last.cwT;
+          dOut = last.outT;
+        } else {
+          dIn = cur.inT;
+          dCr = cur.crT;
+          dCw = cur.cwT;
+          dOut = cur.outT;
+        }
+        prevTotal = cur;
+      } else if (last) {
+        dIn = last.inT;
+        dCr = last.crT;
+        dCw = last.cwT;
+        dOut = last.outT;
+      }
+
+      const dCrClamped = Math.min(dCr, dIn);
+      const dCwClamped = Math.min(dCw, Math.max(0, dIn - dCrClamped));
+      const dUncached = Math.max(0, dIn - dCrClamped - dCwClamped);
+      const dTot = dUncached + dCwClamped + dCrClamped + dOut;
+      if (dTot <= 0) continue;
+
+      const parsedMs = obj.timestamp ? Date.parse(obj.timestamp) : NaN;
+      const tsMs = Number.isNaN(parsedMs) ? st.mtimeMs : parsedMs;
+      const dateStr = formatShanghaiDate(tsMs);
+      if (!dateStr) continue;
+
+      const stepCtx =
+        last && last.inT > 0 && last.inT + last.outT <= dTot * 1.1 ? last.inT : dIn;
+      const stepCost = estimateModelCostUsd(model, dUncached, dOut, dCrClamped, dCwClamped, {
+        singleCallContextTokens: stepCtx,
+      });
+
+      eventCount += 1;
+      const existing = days.get(dateStr) ?? {
+        date: dateStr,
+        inputTokens: 0,
+        cacheWriteTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        events: 0,
+        lastTsMs: 0,
+        estimatedCostUsd: 0,
+      };
+      existing.inputTokens += dUncached;
+      existing.cacheWriteTokens += dCwClamped;
+      existing.cacheReadTokens += dCrClamped;
+      existing.outputTokens += dOut;
+      existing.totalTokens += dTot;
+      existing.events += 1;
+      if (tsMs > existing.lastTsMs) existing.lastTsMs = tsMs;
+      existing.estimatedCostUsd += stepCost;
+      days.set(dateStr, existing);
+    } catch {
+      // ignore malformed JSONL line
+    }
+  }
+
+  return { days, eventCount };
+}
+
+function findLatestCodexStateDb(codexDir: string): string {
+  const fallback = path.join(codexDir, 'state_5.sqlite');
+  if (!fs.existsSync(codexDir)) return fallback;
+  try {
+    const candidates = fs
+      .readdirSync(codexDir)
+      .filter((f) => /^state_\d+\.sqlite$/.test(f))
+      .sort((a, b) => {
+        const na = Number(a.match(/_(\d+)\.sqlite$/)?.[1] ?? 0);
+        const nb = Number(b.match(/_(\d+)\.sqlite$/)?.[1] ?? 0);
+        return nb - na;
+      });
+    if (candidates.length > 0) return path.join(codexDir, candidates[0]);
+  } catch {
+    // ignore
+  }
+  return fallback;
 }
 
 interface SessionAgg {
@@ -188,29 +439,41 @@ export class UsageService {
       model: string;
       dateStr: string;
       inputTokens: number;
+      cacheWriteTokens?: number;
       outputTokens: number;
       cacheReadTokens: number;
       totalTokens: number;
       turns: number;
+      singleCallContextTokens?: number;
+      costUsdOverride?: number;
     }) => {
       const {
         runtime,
         model,
         dateStr,
         inputTokens,
+        cacheWriteTokens = 0,
         outputTokens,
         cacheReadTokens,
         totalTokens,
         turns,
+        singleCallContextTokens,
+        costUsdOverride,
       } = params;
       if (totalTokens <= 0) return;
-      const cost = estimateCostUsd(model, inputTokens, outputTokens, cacheReadTokens);
+      const nonCacheInputTokens = inputTokens + cacheWriteTokens;
+      const cost =
+        costUsdOverride !== undefined
+          ? costUsdOverride
+          : estimateModelCostUsd(model, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, {
+              singleCallContextTokens,
+            });
 
       allTimeTokens += totalTokens;
 
       const rt = runtimeMap.get(runtime)!;
       rt.turns += turns;
-      rt.inputTokens += inputTokens;
+      rt.inputTokens += nonCacheInputTokens;
       rt.outputTokens += outputTokens;
       rt.cacheReadTokens += cacheReadTokens;
       rt.totalTokens += totalTokens;
@@ -219,7 +482,7 @@ export class UsageService {
         last30dTokens += totalTokens;
         last30dEstimatedCostUsd += cost;
         rt.estimatedCostUsd30d += cost;
-        total30dInput += inputTokens;
+        total30dInput += nonCacheInputTokens;
         total30dCacheRead += cacheReadTokens;
       }
       if (dateStr >= cutoff7dStr) {
@@ -237,7 +500,7 @@ export class UsageService {
       const dp = dailyMap.get(dateStr);
       if (dp) {
         dp.totalTokens += totalTokens;
-        dp.inputTokens += inputTokens;
+        dp.inputTokens += nonCacheInputTokens;
         dp.outputTokens += outputTokens;
         dp.cacheReadTokens += cacheReadTokens;
         dp.turns += turns;
@@ -260,7 +523,7 @@ export class UsageService {
         estimatedCostUsd: 0,
       };
       existingModel.turns += turns;
-      existingModel.inputTokens += inputTokens;
+      existingModel.inputTokens += nonCacheInputTokens;
       existingModel.outputTokens += outputTokens;
       existingModel.cacheReadTokens += cacheReadTokens;
       existingModel.totalTokens += totalTokens;
@@ -318,9 +581,10 @@ export class UsageService {
               }
               if (rec.kind === 'ownership') continue;
               const inputTok = Number(rec.inputTokens ?? 0);
+              const cacheWriteTok = Number(rec.cacheCreateTokens ?? 0);
               const outputTok = Number(rec.outputTokens ?? 0);
-              const cacheTok = Number(rec.cacheReadTokens ?? 0) + Number(rec.cacheCreateTokens ?? 0);
-              const totalTok = inputTok + outputTok + cacheTok;
+              const cacheReadTok = Number(rec.cacheReadTokens ?? 0);
+              const totalTok = inputTok + cacheWriteTok + outputTok + cacheReadTok;
               if (totalTok <= 0) continue;
 
               const tsMs = rec.ts ? new Date(rec.ts).getTime() : nowMs;
@@ -331,8 +595,9 @@ export class UsageService {
                 model,
                 dateStr,
                 inputTokens: inputTok,
+                cacheWriteTokens: cacheWriteTok,
                 outputTokens: outputTok,
-                cacheReadTokens: cacheTok,
+                cacheReadTokens: cacheReadTok,
                 totalTokens: totalTok,
                 turns: 1,
               });
@@ -350,9 +615,9 @@ export class UsageService {
                 turns: 0,
                 lastActivityMs: tsMs,
               };
-              prev.inputTokens += inputTok;
+              prev.inputTokens += inputTok + cacheWriteTok;
               prev.outputTokens += outputTok;
-              prev.cacheReadTokens += cacheTok;
+              prev.cacheReadTokens += cacheReadTok;
               prev.totalTokens += totalTok;
               prev.turns += 1;
               prev.model = model;
@@ -454,6 +719,7 @@ export class UsageService {
                 cacheReadTokens: cacheTok,
                 totalTokens: tot,
                 turns: 1,
+                singleCallContextTokens: inTok + cacheTok,
               });
 
               sInput += inTok;
@@ -494,35 +760,125 @@ export class UsageService {
       }
     }
 
-    // 3. Codex read-only SQLite threads.tokens_used
-    const codexDb = openReadOnlySqlite(path.join(this.homeDir, '.codex', 'state_5.sqlite'));
+    // 3. Codex read-only SQLite threads + rollout JSONL exact token_count deltas
+    const codexDir = path.join(this.homeDir, '.codex');
+    const codexDb = openReadOnlySqlite(findLatestCodexStateDb(codexDir));
     if (codexDb) {
       try {
-        const rows = codexDb
-          .prepare(
-            `SELECT id, title, first_user_message, COALESCE(model, 'codex') as model,
-                    tokens_used, COALESCE(updated_at_ms, updated_at * 1000) as updated_ms
-             FROM threads
-             WHERE tokens_used > 0`
-          )
-          .all() as Array<{
-          id: string;
-          title: string;
-          first_user_message: string;
-          model: string;
-          tokens_used: number;
-          updated_ms: number;
+        const colRows = codexDb.prepare('PRAGMA table_info(threads)').all() as Array<{
+          name: string;
         }>;
+        const cols = new Set(colRows.map((c) => c.name));
+        const wanted = [
+          'id',
+          'name',
+          'title',
+          'first_user_message',
+          'model',
+          'tokens_used',
+          'updated_at_ms',
+          'updated_at',
+          'created_at',
+          'rollout_path',
+          'source',
+          'archived',
+        ].filter((c) => cols.has(c));
+        const whereParts = ['tokens_used > 0'];
+        if (cols.has('archived')) whereParts.push('COALESCE(archived, 0) = 0');
+        const rows = codexDb
+          .prepare(`SELECT ${wanted.join(', ')} FROM threads WHERE ${whereParts.join(' AND ')}`)
+          .all() as Array<Record<string, unknown>>;
 
         for (const r of rows) {
-          const tot = Number(r.tokens_used ?? 0);
+          const tid = String(r.id ?? '');
+          if (!tid || botmuxCliSessionIds.has(tid)) continue;
+          const tot = Number(r.tokens_used ?? 0) || 0;
           if (tot <= 0) continue;
-          const tsMs = Number(r.updated_ms || nowMs);
-          const dateStr = formatShanghaiDate(tsMs);
-          const model = r.model || 'codex';
-          // Codex threads table records aggregate tokens_used (estimate 85% input/cache, 15% output)
-          const estOutput = Math.round(tot * 0.12);
-          const estCache = Math.round(tot * 0.65);
+          const rawUpdatedMs =
+            Number(r.updated_at_ms || 0) ||
+            Number(r.updated_at || r.created_at || 0) * 1000 ||
+            nowMs;
+          const model = String(r.model || 'codex');
+          const title = String(r.name || r.title || r.first_user_message || tid).slice(0, 80);
+          const sourceStr = String(r.source ?? '').toLowerCase();
+          const isSubagent = sourceStr.includes('subagent');
+          const rawRollout = typeof r.rollout_path === 'string' ? r.rollout_path.trim() : '';
+          const resolvedRollout = rawRollout
+            ? path.isAbsolute(rawRollout)
+              ? rawRollout
+              : path.join(codexDir, rawRollout)
+            : '';
+
+          const rollout = resolvedRollout
+            ? parseCodexRolloutDailyUsage(resolvedRollout, model)
+            : null;
+
+          if (rollout && rollout.eventCount > 0) {
+            let sInput = 0;
+            let sOutput = 0;
+            let sCache = 0;
+            let sTotal = 0;
+            let sTurns = 0;
+            let maxDateStr = '';
+            let maxLastTs = rawUpdatedMs;
+
+            for (const day of rollout.days.values()) {
+              addBucket({
+                runtime: 'codex',
+                model,
+                dateStr: day.date,
+                inputTokens: day.inputTokens,
+                cacheWriteTokens: day.cacheWriteTokens,
+                outputTokens: day.outputTokens,
+                cacheReadTokens: day.cacheReadTokens,
+                totalTokens: day.totalTokens,
+                turns: day.events,
+                costUsdOverride: day.estimatedCostUsd,
+              });
+              sInput += day.inputTokens + day.cacheWriteTokens;
+              sOutput += day.outputTokens;
+              sCache += day.cacheReadTokens;
+              sTotal += day.totalTokens;
+              sTurns += day.events;
+              if (day.date > maxDateStr) maxDateStr = day.date;
+              if (day.lastTsMs > maxLastTs) maxLastTs = day.lastTsMs;
+            }
+
+            if (sTotal > 0) {
+              runtimeMap.get('codex')!.sessions += 1;
+              const mb = modelMap.get(`codex:${model}`);
+              if (mb) mb.sessions += 1;
+
+              if (maxDateStr >= cutoff30dStr) {
+                sessionAggs.push({
+                  id: `codex:${tid}`,
+                  runtime: 'codex',
+                  title,
+                  model,
+                  inputTokens: sInput,
+                  outputTokens: sOutput,
+                  cacheReadTokens: sCache,
+                  totalTokens: sTotal,
+                  turns: Math.max(1, sTurns),
+                  lastActivityMs: maxLastTs,
+                });
+              }
+            }
+            continue;
+          }
+
+          // Rollout missing/pruned or had 0 token_count events: guard against forked parent counter inheritance
+          if (
+            (isSubagent && tot > 100_000_000) ||
+            (rollout && rollout.eventCount === 0 && tot > 100_000_000)
+          ) {
+            continue;
+          }
+
+          const dateStr = formatShanghaiDate(rawUpdatedMs);
+          // Empirically calibrated Codex cache mix when rollout JSONL is unavailable (96% cache, 3% input, 1% output)
+          const estOutput = Math.round(tot * 0.01);
+          const estCache = Math.round(tot * 0.96);
           const estInput = Math.max(0, tot - estOutput - estCache);
 
           addBucket({
@@ -542,16 +898,16 @@ export class UsageService {
           // Include recent 30d codex threads in topSessions candidate pool
           if (dateStr >= cutoff30dStr) {
             sessionAggs.push({
-              id: `codex:${r.id}`,
+              id: `codex:${tid}`,
               runtime: 'codex',
-              title: (r.title || r.first_user_message || r.id).slice(0, 80),
+              title,
               model,
               inputTokens: estInput,
               outputTokens: estOutput,
               cacheReadTokens: estCache,
               totalTokens: tot,
               turns: 1,
-              lastActivityMs: tsMs,
+              lastActivityMs: rawUpdatedMs,
             });
           }
         }
