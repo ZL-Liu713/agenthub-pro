@@ -500,8 +500,8 @@ for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], 
         raw_txt = str(obj.get("content") or obj.get("text") or "")
 
         if t in ("SYSTEM_MESSAGE", "GENERIC"):
-            for m in re.finditer(r'Task id "([0-9a-f-]{8,}/task-\d+)" finished|(?:Killed|Cancelled|Canceled|Stopped|Terminated)\s+task[: ]+"?([0-9a-f-]{8,}/task-\d+)', raw_txt, re.I):
-                tid = m.group(1) or m.group(2)
+            for m in re.finditer(r'Task id "([0-9a-f-]{8,}/task-\d+)" finished|(?:Killed|Cancelled|Canceled|Stopped|Terminated)\s+task[: ]+"?([0-9a-f-]{8,}/task-\d+)|task[: ]+"?([0-9a-f-]{8,}/task-\d+)"?\s+(?:was |has been )?(?:killed|cancelled|canceled|stopped|terminated|finished|exited)', raw_txt, re.I):
+                tid = m.group(1) or m.group(2) or m.group(3)
                 if tid:
                     finished_bg.add(tid)
                     finished_short.add(tid.split("/")[-1])

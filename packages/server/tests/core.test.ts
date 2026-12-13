@@ -2831,6 +2831,7 @@ describe('AGY IsDaemon parallel tool calls, authoritative idle state & remote qu
     };
 
     // 1. Parallel tool_calls: tc[0] normal script (DONE) + tc[1] IsDaemon="true" string (RUNNING task-406)
+    //    PLUS a cancelled normal background task ("Task \".../task-479\" cancelled.") via manage_task(kill)
     writeConv(cidDaemon, 'task-406.log', [
       {
         type: 'PLANNER_RESPONSE',
@@ -2859,6 +2860,24 @@ describe('AGY IsDaemon parallel tool calls, authoritative idle state & remote qu
         status: 'RUNNING',
         created_at: startIso,
         content: `Created At: ${startIso}\nTool is running as a background task with task id: ${cidDaemon}/task-406\nTask Description: exec demo-server --host 0.0.0.0 --port 8090\nTask logs are available at: file:///tmp/task-406.log`,
+      },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: replyIso,
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 60"', WaitMsBeforeAsync: '500' } }],
+      },
+      {
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: replyIso,
+        content: `Created At: ${replyIso}\nTool is running as a background task with task id: ${cidDaemon}/task-479\nTask Description: sleep 60`,
+      },
+      {
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: replyIso,
+        content: `Created At: ${replyIso}\nCompleted At: ${replyIso}\nTask "${cidDaemon}/task-479" cancelled.`,
       },
       {
         type: 'PLANNER_RESPONSE',
