@@ -489,15 +489,6 @@ export function detectActiveAgyBackgroundTask(params: {
     notFullyIdle,
     dbAuthoritativeIdle,
   } = params;
-  // When AGY itself flushed CASCADE_RUN_STATUS_IDLE + not_fully_idle=0 at or after the final reply,
-  // any surviving child process / task-*.log (e.g. an IsDaemon dev server) is non-blocking.
-  if (
-    dbAuthoritativeIdle &&
-    insight?.endedWithFinalReply &&
-    (insight.activeTools?.length ?? 0) === 0
-  ) {
-    return { active: false, taskIds: [], latestLogMs: 0, waitingChildProcess: false };
-  }
   const agyRoot = path.join(homeDir, '.gemini', 'antigravity-cli');
   const tasksDir = path.join(agyRoot, 'brain', extId, '.system_generated', 'tasks');
   const lockPath = path.join(agyRoot, 'presence', `${extId}.lock`);
@@ -570,8 +561,15 @@ export function detectActiveAgyBackgroundTask(params: {
     }
   }
 
-  // 3. Even if the start event scrolled past the transcript tail, actively written task-*.log (<= 3m) means running
-  if (activeIds.size === 0 && fs.existsSync(tasksDir)) {
+  // 3. Even if the start event scrolled past the transcript tail, actively written task-*.log (<= 3m) means running.
+  // Skip this blind directory scan when AGY explicitly flushed CASCADE_RUN_STATUS_IDLE + not_fully_idle=0 after
+  // the final reply and no non-daemon openBgTasks remain (prevents scrolled-out IsDaemon servers from locking running).
+  const suppressBlindLogScan =
+    Boolean(dbAuthoritativeIdle) &&
+    openTasks.length === 0 &&
+    Boolean(insight?.endedWithFinalReply) &&
+    (insight?.activeTools?.length ?? 0) === 0;
+  if (activeIds.size === 0 && !suppressBlindLogScan && fs.existsSync(tasksDir)) {
     try {
       const entries = fs.readdirSync(tasksDir);
       for (const name of entries) {

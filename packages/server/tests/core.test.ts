@@ -2785,6 +2785,7 @@ describe('AGY IsDaemon parallel tool calls, authoritative idle state & remote qu
     const cidDaemon = '1111aaaa-1111-4111-8111-111111111111';
     const cidScrolledDaemon = '2222bbbb-2222-4222-8222-222222222222';
     const cidRealBg = '3333cccc-3333-4333-8333-333333333333';
+    const cidRealBgIdleDb = '4444dddd-4444-4444-8444-444444444444';
 
     const nowMs = Date.now();
     const replyMs = nowMs - 90_000;
@@ -2805,12 +2806,14 @@ describe('AGY IsDaemon parallel tool calls, authoritative idle state & remote qu
         `INSERT INTO conversation_summaries VALUES
           (?, 'Demo Server Session', 'p', 20, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'cli', 'p1', 'agy', 0, 0, ?),
           (?, 'Scrolled Daemon Session', 'p', 120, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'cli', 'p1', 'agy', 0, 0, ?),
-          (?, 'Real Background Job', 'p', 15, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'cli', 'p1', 'agy', 1, 0, ?)`
+          (?, 'Real Background Job', 'p', 15, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'cli', 'p1', 'agy', 1, 0, ?),
+          (?, 'Real Bg Job After Idle Flush', 'p', 30, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'cli', 'p1', 'agy', 0, 0, ?)`
       )
       .run(
         cidDaemon, replyIso, tmpHome, startIso,
         cidScrolledDaemon, replyIso, tmpHome, startIso,
-        cidRealBg, replyIso, tmpHome, startIso
+        cidRealBg, replyIso, tmpHome, startIso,
+        cidRealBgIdleDb, replyIso, tmpHome, startIso
       );
     sumDb.close();
 
@@ -2897,6 +2900,28 @@ describe('AGY IsDaemon parallel tool calls, authoritative idle state & remote qu
       },
     ]);
 
+    // 4. Genuine non-daemon background task whose DB not_fully_idle dropped to 0 while task-307.log is still active -> MUST stay running!
+    writeConv(cidRealBgIdleDb, 'task-307.log', [
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: startIso,
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"python3 build_and_upload.py"', WaitMsBeforeAsync: '10000' } }],
+      },
+      {
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: startIso,
+        content: `Created At: ${startIso}\nTool is running as a background task with task id: ${cidRealBgIdleDb}/task-307\nTask Description: python3 build_and_upload.py`,
+      },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: replyIso,
+        content: '已提交双区镜像构建，正在等待完成。',
+      },
+    ]);
+
     // Local SessionService check
     const appDb = createDatabase(':memory:');
     const svc = new SessionService(appDb, tmpHome);
@@ -2906,6 +2931,9 @@ describe('AGY IsDaemon parallel tool calls, authoritative idle state & remote qu
     const localBg = localRes.sessions.find((s) => s.externalId === cidRealBg);
     expect(localBg?.status).toBe('running');
     expect(localBg?.sourceMeta.activeBgTasks).toEqual(['task-2600']);
+    const localBgIdle = localRes.sessions.find((s) => s.externalId === cidRealBgIdleDb);
+    expect(localBgIdle?.status).toBe('running');
+    expect(localBgIdle?.sourceMeta.activeBgTasks).toEqual(['task-307']);
     appDb.close();
 
     // Remote REMOTE_PROBE_PY check (real python3 execution!)
@@ -2928,6 +2956,9 @@ describe('AGY IsDaemon parallel tool calls, authoritative idle state & remote qu
     const remoteBg = pyJson.sessions.find((s) => s.externalId === cidRealBg);
     expect(remoteBg?.status).toBe('running');
     expect(remoteBg?.sourceMeta?.activeBgTasks).toEqual(['task-2600']);
+    const remoteBgIdle = pyJson.sessions.find((s) => s.externalId === cidRealBgIdleDb);
+    expect(remoteBgIdle?.status).toBe('running');
+    expect(remoteBgIdle?.sourceMeta?.activeBgTasks).toEqual(['task-307']);
   });
 
   it('notifies when a remote session completes a quick turn between polls without sampling a running frame', async () => {

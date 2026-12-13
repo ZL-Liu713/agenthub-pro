@@ -586,7 +586,7 @@ for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], 
         and (db_ts > 0)
         and (tp_mt == 0 or db_ts >= tp_mt - 5.0)
     )
-    if (not killed) and (not (db_authoritative_idle and ended_final and not active_tools)):
+    if not killed:
         for short_id, st_ts, is_sched, is_one_shot, timer_sec in open_bg:
             lp = os.path.join(tdir, f"{short_id}.log")
             lmt = os.path.getmtime(lp) if os.path.isfile(lp) else 0
@@ -609,7 +609,8 @@ for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], 
                 bg_ids = open_cmd_bg
             elif not_fully_idle:
                 waiting_bg_child = True
-        if not bg_ids and os.path.isdir(tdir):
+        suppress_blind_log_scan = db_authoritative_idle and (not open_bg) and ended_final and (not active_tools)
+        if (not bg_ids) and (not suppress_blind_log_scan) and os.path.isdir(tdir):
             try:
                 for fn in os.listdir(tdir):
                     if re.match(r"^task-\d+\.log$", fn):
