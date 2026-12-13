@@ -424,6 +424,46 @@ for cid, row in agy_meta.items():
         mt = os.path.getmtime(tp) if os.path.isfile(tp) else 0
         agy_candidates[cid] = (tp, mt)
 
+def _norm_cmd_key(raw):
+    s = str(raw or "").strip()
+    if len(s) >= 2 and s.startswith('"') and s.endswith('"'):
+        try:
+            u = json.loads(s)
+            if isinstance(u, str):
+                s = u
+        except Exception:
+            pass
+    return re.sub(r"\s+", " ", s).strip()[:64]
+
+def _parse_pending_calls(calls):
+    out = []
+    for c in calls:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or (c.get("function") or {}).get("name") or "")
+        raw_args = c.get("args")
+        if raw_args is None:
+            raw_args = c.get("arguments")
+        if raw_args is None and isinstance(c.get("function"), dict):
+            raw_args = c["function"].get("arguments")
+        is_daemon = False
+        cmd_key = ""
+        if isinstance(raw_args, dict):
+            dv = raw_args.get("IsDaemon")
+            if dv is None:
+                dv = raw_args.get("isDaemon")
+            if dv is True or (isinstance(dv, str) and dv.strip().lower() == "true"):
+                is_daemon = True
+            cmd_v = raw_args.get("CommandLine") or raw_args.get("commandLine") or raw_args.get("command")
+            if isinstance(cmd_v, str):
+                cmd_key = _norm_cmd_key(cmd_v)
+        if not is_daemon and raw_args is not None:
+            s_args = raw_args if isinstance(raw_args, str) else json.dumps(raw_args)
+            if re.search(r'"IsDaemon"\s*:\s*(?:true|"true")', s_args, re.I):
+                is_daemon = True
+        out.append((is_daemon, name == "schedule", cmd_key))
+    return out
+
 agy_sessions = []
 for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], reverse=True)[:40]:
     row = agy_meta.get(cid, {})
@@ -443,7 +483,7 @@ for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], 
     started_bg = {}
     finished_bg = set()
     finished_short = set()
-    prev_sched = prev_daemon = False
+    pending_calls = []
 
     for ln in lines:
         if not ln.startswith("{"):
@@ -472,24 +512,41 @@ for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], 
                     if info and info[3]:
                         finished_bg.add(tid)
                         finished_short.add(info[0])
-            if t == "GENERIC" and obj.get("status") == "RUNNING" and not prev_daemon:
+            if t == "GENERIC" and obj.get("status") == "RUNNING":
                 ms = re.search(r"Tool is running as a background task with task id:\s*([0-9a-f-]{8,}/task-\d+)", raw_txt, re.I)
                 if ms:
                     fid = ms.group(1)
-                    cm = re.search(r"Created At:\s*([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.+\-Z]+)", raw_txt)
-                    is_cron = bool(re.search(r"Task Description:\s*Cron\b", raw_txt, re.I))
-                    tm = re.search(r"Task Description:\s*Timer:\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|h|hr|hrs)\b", raw_txt, re.I)
-                    timer_sec = None
-                    if tm:
-                        tv = float(tm.group(1))
-                        tu = tm.group(2).lower()
-                        timer_sec = tv * 3600 if tu.startswith("h") else (tv * 60 if tu.startswith("m") else tv)
-                    is_one_shot = (not is_cron) and (timer_sec is not None or bool(re.search(r"Task Description:\s*Timer\b", raw_txt, re.I)))
-                    started_bg[fid] = (fid.split("/")[-1], parse_iso_ts(cm.group(1)) if cm else None, prev_sched or is_cron or is_one_shot, is_one_shot, timer_sec)
-            prev_sched = prev_daemon = False
+                    sid_short = fid.split("/")[-1]
+                    dm = re.search(r"Task Description:\s*([\s\S]*?)(?:\nTask logs|\nLog output|$)", raw_txt, re.I)
+                    dnorm = re.sub(r"\s+", " ", dm.group(1)).strip() if dm else ""
+                    m_idx = -1
+                    if dnorm:
+                        for idx_p, (_isd, _iss, ckey) in enumerate(pending_calls):
+                            if len(ckey) >= 12 and (ckey[:40] in dnorm or dnorm[:40] in ckey):
+                                m_idx = idx_p
+                                break
+                    matched = pending_calls.pop(m_idx) if m_idx >= 0 else (pending_calls.pop(0) if pending_calls else None)
+                    if matched and matched[0]:
+                        finished_bg.add(fid)
+                        finished_short.add(sid_short)
+                    else:
+                        cm = re.search(r"Created At:\s*([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.+\-Z]+)", raw_txt)
+                        is_cron = bool(re.search(r"Task Description:\s*Cron\b", raw_txt, re.I))
+                        tm = re.search(r"Task Description:\s*Timer:\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|h|hr|hrs)\b", raw_txt, re.I)
+                        timer_sec = None
+                        if tm:
+                            tv = float(tm.group(1))
+                            tu = tm.group(2).lower()
+                            timer_sec = tv * 3600 if tu.startswith("h") else (tv * 60 if tu.startswith("m") else tv)
+                        is_one_shot = (not is_cron) and (timer_sec is not None or bool(re.search(r"Task Description:\s*Timer\b", raw_txt, re.I)))
+                        started_bg[fid] = (sid_short, parse_iso_ts(cm.group(1)) if cm else None, bool(matched and matched[1]) or is_cron or is_one_shot, is_one_shot, timer_sec)
+            elif t == "GENERIC" and pending_calls:
+                nd_idx = next((idx_p for idx_p, p_item in enumerate(pending_calls) if not p_item[0]), -1)
+                pending_calls.pop(nd_idx if nd_idx >= 0 else 0)
 
         if t == "USER_INPUT" or obj.get("source") == "USER":
             ended_final = False
+            pending_calls = []
             if not first_user:
                 first_user = clean_text(raw_txt, 100)
         elif t == "GENERIC":
@@ -499,8 +556,7 @@ for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], 
             calls = obj.get("tool_calls") if isinstance(obj.get("tool_calls"), list) else []
             tnames = [str(c.get("name") or (c.get("function") or {}).get("name") or "") for c in calls if isinstance(c, dict)]
             tnames = [x for x in tnames if x]
-            prev_sched = "schedule" in tnames
-            prev_daemon = any('"IsDaemon":true' in json.dumps(c).replace(" ", "") for c in calls if isinstance(c, dict))
+            pending_calls = _parse_pending_calls(calls)
             if tnames:
                 active_tools = tnames
                 asked_q = "ask_question" in tnames
@@ -523,7 +579,14 @@ for cid, (tp, tp_mt) in sorted(agy_candidates.items(), key=lambda kv: kv[1][1], 
     waiting_bg_child = False
     tdir = os.path.join(agy_brain, cid, ".system_generated", "tasks")
     lock_exists = os.path.exists(os.path.join(agy_root, "presence", f"{cid}.lock"))
-    if not killed:
+    db_authoritative_idle = (
+        ("IDLE" in raw_status)
+        and (not not_fully_idle)
+        and (not killed)
+        and (db_ts > 0)
+        and (tp_mt == 0 or db_ts >= tp_mt - 5.0)
+    )
+    if (not killed) and (not (db_authoritative_idle and ended_final and not active_tools)):
         for short_id, st_ts, is_sched, is_one_shot, timer_sec in open_bg:
             lp = os.path.join(tdir, f"{short_id}.log")
             lmt = os.path.getmtime(lp) if os.path.isfile(lp) else 0

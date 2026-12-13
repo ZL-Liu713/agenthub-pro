@@ -2775,3 +2775,232 @@ describe('Accurate pay-as-you-go pricing & Codex rollout delta accounting', () =
     expect(pyTotalCost).toBeCloseTo(4.1183, 3);
   });
 });
+
+describe('AGY IsDaemon parallel tool calls, authoritative idle state & remote quick-turn completion', () => {
+  it('treats parallel string-typed IsDaemon servers and scrolled-out daemon logs as completed while keeping real bg tasks running (local & remote)', () => {
+    const tmpHome = makeTempHome();
+    const agyDir = path.join(tmpHome, '.gemini', 'antigravity-cli');
+    fs.mkdirSync(path.join(agyDir, 'presence'), { recursive: true });
+
+    const cidDaemon = '1111aaaa-1111-4111-8111-111111111111';
+    const cidScrolledDaemon = '2222bbbb-2222-4222-8222-222222222222';
+    const cidRealBg = '3333cccc-3333-4333-8333-333333333333';
+
+    const nowMs = Date.now();
+    const replyMs = nowMs - 90_000;
+    const replyIso = new Date(replyMs).toISOString();
+    const startIso = new Date(nowMs - 45 * 60_000).toISOString();
+
+    const sumDb = createDatabase(path.join(agyDir, 'conversation_summaries.db'));
+    sumDb.db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT, preview TEXT, step_count INTEGER, last_modified_time TEXT,
+        workspace_uris TEXT, status TEXT, source TEXT, project_id TEXT,
+        agent_name TEXT, not_fully_idle INTEGER, killed INTEGER, last_user_input_time TEXT
+      );
+    `);
+    sumDb.db
+      .prepare(
+        `INSERT INTO conversation_summaries VALUES
+          (?, 'Demo Server Session', 'p', 20, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'cli', 'p1', 'agy', 0, 0, ?),
+          (?, 'Scrolled Daemon Session', 'p', 120, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'cli', 'p1', 'agy', 0, 0, ?),
+          (?, 'Real Background Job', 'p', 15, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 'cli', 'p1', 'agy', 1, 0, ?)`
+      )
+      .run(
+        cidDaemon, replyIso, tmpHome, startIso,
+        cidScrolledDaemon, replyIso, tmpHome, startIso,
+        cidRealBg, replyIso, tmpHome, startIso
+      );
+    sumDb.close();
+
+    const writeConv = (cid: string, taskLogName: string, lines: object[]) => {
+      const logDir = path.join(agyDir, 'brain', cid, '.system_generated', 'logs');
+      const tasksDir = path.join(agyDir, 'brain', cid, '.system_generated', 'tasks');
+      fs.mkdirSync(logDir, { recursive: true });
+      fs.mkdirSync(tasksDir, { recursive: true });
+      fs.writeFileSync(path.join(agyDir, 'presence', `${cid}.lock`), '');
+      const tp = path.join(logDir, 'transcript.jsonl');
+      fs.writeFileSync(tp, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+      fs.utimesSync(tp, new Date(replyMs), new Date(replyMs));
+      // Active log written right now (simulating live HTTP access log or training progress)
+      fs.writeFileSync(path.join(tasksDir, taskLogName), 'INFO: GET /health 200 OK\n');
+    };
+
+    // 1. Parallel tool_calls: tc[0] normal script (DONE) + tc[1] IsDaemon="true" string (RUNNING task-406)
+    writeConv(cidDaemon, 'task-406.log', [
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: startIso,
+        tool_calls: [
+          { name: 'run_command', args: { CommandLine: '"python3 check.py"', WaitMsBeforeAsync: '10000' } },
+          {
+            name: 'run_command',
+            args: {
+              CommandLine: '"exec demo-server --host 0.0.0.0 --port 8090"',
+              IsDaemon: 'true',
+              WaitMsBeforeAsync: '2000',
+            },
+          },
+        ],
+      },
+      {
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: startIso,
+        content: `Created At: ${startIso}\nCompleted At: ${startIso}\nCommand exited with code 0.`,
+      },
+      {
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: startIso,
+        content: `Created At: ${startIso}\nTool is running as a background task with task id: ${cidDaemon}/task-406\nTask Description: exec demo-server --host 0.0.0.0 --port 8090\nTask logs are available at: file:///tmp/task-406.log`,
+      },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: replyIso,
+        content: '已完成文档整合与接口核验，所有检查均已通过。',
+      },
+    ]);
+
+    // 2. Scrolled-out daemon: task-406 start scrolled out of tail, log still written 0s ago, DB authoritative idle
+    writeConv(cidScrolledDaemon, 'task-406.log', [
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: replyIso,
+        content: '已交付最终设计文档并核验完成。',
+      },
+    ]);
+
+    // 3. Genuine non-daemon background task with not_fully_idle=1 -> MUST stay running
+    writeConv(cidRealBg, 'task-2600.log', [
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: startIso,
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"python3 train.py"', WaitMsBeforeAsync: '5000' } }],
+      },
+      {
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: startIso,
+        content: `Created At: ${startIso}\nTool is running as a background task with task id: ${cidRealBg}/task-2600\nTask Description: python3 train.py`,
+      },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: replyIso,
+        content: '后台训练任务已启动，正在等待完成通知。',
+      },
+    ]);
+
+    // Local SessionService check
+    const appDb = createDatabase(':memory:');
+    const svc = new SessionService(appDb, tmpHome);
+    const localRes = svc.refreshFast();
+    expect(localRes.sessions.find((s) => s.externalId === cidDaemon)?.status).toBe('completed');
+    expect(localRes.sessions.find((s) => s.externalId === cidScrolledDaemon)?.status).toBe('completed');
+    const localBg = localRes.sessions.find((s) => s.externalId === cidRealBg);
+    expect(localBg?.status).toBe('running');
+    expect(localBg?.sourceMeta.activeBgTasks).toEqual(['task-2600']);
+    appDb.close();
+
+    // Remote REMOTE_PROBE_PY check (real python3 execution!)
+    const pyRes = spawnSync('python3', ['-c', REMOTE_PROBE_PY], {
+      env: { ...process.env, HOME: tmpHome },
+      encoding: 'utf8',
+    });
+    expect(pyRes.status).toBe(0);
+    const pyOut = pyRes.stdout.trim();
+    const pyText = pyOut.startsWith('GZIP:')
+      ? gunzipSync(Buffer.from(pyOut.slice(5).trim(), 'base64')).toString('utf8')
+      : pyOut;
+    const pyJson = JSON.parse(pyText) as {
+      ok: boolean;
+      sessions: Array<{ runtime: string; externalId: string; status: string; sourceMeta?: { activeBgTasks?: string[] } }>;
+    };
+    expect(pyJson.ok).toBe(true);
+    expect(pyJson.sessions.find((s) => s.externalId === cidDaemon)?.status).toBe('completed');
+    expect(pyJson.sessions.find((s) => s.externalId === cidScrolledDaemon)?.status).toBe('completed');
+    const remoteBg = pyJson.sessions.find((s) => s.externalId === cidRealBg);
+    expect(remoteBg?.status).toBe('running');
+    expect(remoteBg?.sourceMeta?.activeBgTasks).toEqual(['task-2600']);
+  });
+
+  it('notifies when a remote session completes a quick turn between polls without sampling a running frame', async () => {
+    const tmpHome = makeTempHome();
+    const appDb = createDatabase(':memory:');
+    appDb.updateSettings({
+      notifyMacOs: false,
+      notifyBotmuxFeishu: false,
+      notifyOnSessionComplete: true,
+      dndEnabled: false,
+    });
+    const runtimes = new RuntimeRegistryService(appDb, tmpHome);
+    const sessions = new SessionService(appDb, tmpHome);
+    const tasks = new TaskService(appDb, tmpHome);
+    const notifier = new NotificationService(appDb, tmpHome);
+    const notifySpy = vi.spyOn(notifier, 'notify');
+    const watchdog = new WatchdogService(appDb, runtimes, sessions, tasks, notifier, {
+      homeDir: tmpHome,
+      executor: async () => ({ ok: true, output: 'ok' }),
+    });
+
+    const baseMs = Date.now();
+    const t0Iso = new Date(baseMs - 10 * 60_000).toISOString();
+    const t1Iso = new Date(baseMs - 20_000).toISOString();
+    const staleIso = new Date(baseMs - 15 * 60_000).toISOString();
+
+    const makeRemote = (id: string, lastActivityAt: string, lastReply: string) => ({
+      id,
+      runtime: 'agy' as const,
+      externalId: id.split(':').pop()!,
+      hostId: 'dev-box',
+      hostLabel: 'dev-box',
+      title: 'Quick Remote Task',
+      preview: lastReply,
+      workspacePath: '/work/demo',
+      status: 'completed' as const,
+      model: 'gemini-4-neon',
+      gitBranch: null,
+      stepCount: 10,
+      tokensUsed: 100_000,
+      lastActivityAt,
+      lastUserInputAt: lastActivityAt,
+      linkedTaskId: null,
+      sourceMeta: { lastReply, sshHost: 'dev-box', isRemote: true },
+      updatedAt: lastActivityAt,
+    });
+
+    // 1. Seed baseline silently with t0
+    await watchdog.evaluateSessionTransitions(
+      [makeRemote('remote:dev-box:agy:sess-1', t0Iso, '历史回答内容已记录在案且超过二十四个字符。')],
+      baseMs - 60_000
+    );
+    expect(notifySpy).not.toHaveBeenCalled();
+
+    // 2. Remote turn starts & finishes in <30s between probes -> completed(t0) -> completed(t1)
+    const freshReply = '本轮远端任务已在二十秒内执行完毕并完成了全部接口核验与结果回传。';
+    await watchdog.evaluateSessionTransitions(
+      [
+        makeRemote('remote:dev-box:agy:sess-1', t1Iso, freshReply),
+        // Newly discovered stale session (>15m ago) must NOT trigger spurious notifications
+        makeRemote('remote:dev-box:agy:sess-old', staleIso, '十五分钟前的历史会话结论，不应当在重启或重连时补推。'),
+      ],
+      baseMs
+    );
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    expect(notifySpy.mock.calls[0][0].dedupKey).toBe(`session_done:remote:dev-box:agy:sess-1:${t1Iso}`);
+
+    // 3. Repeated poll with same t1 does NOT re-trigger
+    await watchdog.evaluateSessionTransitions(
+      [makeRemote('remote:dev-box:agy:sess-1', t1Iso, freshReply)],
+      baseMs + 30_000
+    );
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    appDb.close();
+  });
+});

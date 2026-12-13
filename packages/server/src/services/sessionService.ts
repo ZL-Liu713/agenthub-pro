@@ -105,6 +105,63 @@ interface AgyTranscriptInsight {
   tokensUsed: number;
   openBgTasks: OpenBgTaskInfo[];
   finishedBgShortIds: string[];
+  daemonBgShortIds?: string[];
+}
+
+interface PendingToolCallMeta {
+  isDaemon: boolean;
+  isSchedule: boolean;
+  cmdKey: string;
+}
+
+function normalizeCmdKey(raw: string): string {
+  let s = raw.trim();
+  // AGY transcript.jsonl often stores tool args as JSON-encoded strings (double-quoted)
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    try {
+      const parsed = JSON.parse(s);
+      if (typeof parsed === 'string') s = parsed;
+    } catch {
+      // keep raw
+    }
+  }
+  return s.replace(/\s+/g, ' ').trim().slice(0, 64);
+}
+
+function parsePendingToolCalls(
+  calls: Array<{
+    name?: string;
+    args?: Record<string, unknown>;
+    arguments?: unknown;
+    function?: { name?: string; arguments?: unknown };
+  }>
+): PendingToolCallMeta[] {
+  return calls.map((c) => {
+    const name = String(c.name || c.function?.name || '');
+    const rawArgs = c.args ?? c.arguments ?? c.function?.arguments;
+    let isDaemon = false;
+    let cmdKey = '';
+    if (rawArgs && typeof rawArgs === 'object') {
+      const obj = rawArgs as Record<string, unknown>;
+      const dv = obj.IsDaemon ?? obj.isDaemon;
+      if (dv === true || (typeof dv === 'string' && dv.trim().toLowerCase() === 'true')) {
+        isDaemon = true;
+      }
+      const cmd = obj.CommandLine ?? obj.commandLine ?? obj.command;
+      if (typeof cmd === 'string') cmdKey = normalizeCmdKey(cmd);
+    }
+    if (!isDaemon && rawArgs) {
+      const s = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs);
+      if (/"IsDaemon"\s*:\s*(?:true|"true")/i.test(s)) {
+        isDaemon = true;
+      }
+    }
+    return {
+      isDaemon,
+      isSchedule: name === 'schedule',
+      cmdKey,
+    };
+  });
 }
 
 const transcriptInsightCache = new Map<
@@ -153,8 +210,8 @@ function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | nu
     const startedBg = new Map<string, OpenBgTaskInfo>();
     const finishedBg = new Set<string>();
     const finishedBgShort = new Set<string>();
-    let prevPlannerHadSchedule = false;
-    let prevPlannerHadDaemon = false;
+    const daemonBgShort = new Set<string>();
+    let pendingToolCalls: PendingToolCallMeta[] = [];
 
     for (const line of lines) {
       if (!line.startsWith('{')) continue;
@@ -207,30 +264,61 @@ function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | nu
             const mStart = rawTxt.match(
               /Tool is running as a background task with task id:\s*([0-9a-f-]{8,}\/task-\d+)/i
             );
-            if (mStart && !prevPlannerHadDaemon) {
+            if (mStart) {
               const fullId = mStart[1];
               const shortId = fullId.split('/').pop() ?? fullId;
-              const isCron = /Task Description:\s*Cron\b/i.test(rawTxt);
-              const timerDurationMs = parseTimerDurationMs(rawTxt);
-              const isOneShotTimer =
-                !isCron && (timerDurationMs !== null || /Task Description:\s*Timer\b/i.test(rawTxt));
-              startedBg.set(fullId, {
-                fullId,
-                shortId,
-                startedAtMs: parseCreatedAtMs(rawTxt),
-                isSchedule:
-                  prevPlannerHadSchedule || isCron || isOneShotTimer || /\b(cron|timer|schedule)\b/i.test(rawTxt),
-                isOneShotTimer,
-                timerDurationMs,
-              });
+              const descMatch = rawTxt.match(/Task Description:\s*([\s\S]*?)(?:\nTask logs|\nLog output|$)/i);
+              const descNorm = descMatch ? descMatch[1].replace(/\s+/g, ' ').trim() : '';
+              let matchedIdx = -1;
+              if (descNorm) {
+                matchedIdx = pendingToolCalls.findIndex(
+                  (p) =>
+                    p.cmdKey.length >= 12 &&
+                    (descNorm.includes(p.cmdKey.slice(0, 40)) ||
+                      p.cmdKey.includes(descNorm.slice(0, 40)))
+                );
+              }
+              const matched =
+                matchedIdx >= 0
+                  ? pendingToolCalls.splice(matchedIdx, 1)[0]
+                  : pendingToolCalls.shift();
+              if (matched?.isDaemon) {
+                finishedBg.add(fullId);
+                finishedBgShort.add(shortId);
+                daemonBgShort.add(shortId);
+              } else {
+                const isCron = /Task Description:\s*Cron\b/i.test(rawTxt);
+                const timerDurationMs = parseTimerDurationMs(rawTxt);
+                const isOneShotTimer =
+                  !isCron && (timerDurationMs !== null || /Task Description:\s*Timer\b/i.test(rawTxt));
+                startedBg.set(fullId, {
+                  fullId,
+                  shortId,
+                  startedAtMs: parseCreatedAtMs(rawTxt),
+                  isSchedule:
+                    Boolean(matched?.isSchedule) ||
+                    isCron ||
+                    isOneShotTimer ||
+                    /\b(cron|timer|schedule)\b/i.test(rawTxt),
+                  isOneShotTimer,
+                  timerDurationMs,
+                });
+              }
             }
+          } else if (obj.type === 'GENERIC' && pendingToolCalls.length > 0) {
+            // Completed synchronous GENERIC responses correspond to non-daemon tool calls;
+            // keep any pending IsDaemon call intact for its subsequent RUNNING response.
+            const nonDaemonIdx = pendingToolCalls.findIndex((p) => !p.isDaemon);
+            if (nonDaemonIdx >= 0) pendingToolCalls.splice(nonDaemonIdx, 1);
+            else pendingToolCalls.shift();
           }
-          prevPlannerHadSchedule = false;
-          prevPlannerHadDaemon = false;
         }
 
         if (obj.type === 'USER_INPUT' || obj.source === 'USER' || obj.type === 'GENERIC') {
           endedWithFinalReply = false;
+          if (obj.type === 'USER_INPUT' || obj.source === 'USER') {
+            pendingToolCalls = [];
+          }
         }
         if (obj.type === 'PLANNER_RESPONSE') {
           tokensUsed +=
@@ -241,13 +329,7 @@ function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | nu
           const toolNames = calls
             .map((c) => c.name || c.function?.name || '')
             .filter(Boolean);
-          prevPlannerHadSchedule = toolNames.includes('schedule');
-          prevPlannerHadDaemon = calls.some((c) => {
-            const rawArgs = c.args ?? c.arguments ?? c.function?.arguments;
-            if (!rawArgs) return false;
-            const s = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs);
-            return /"IsDaemon"\s*:\s*true/i.test(s);
-          });
+          pendingToolCalls = parsePendingToolCalls(calls);
           if (toolNames.length > 0) {
             activeTools = toolNames;
             askedQuestionTool = toolNames.includes('ask_question');
@@ -292,6 +374,7 @@ function inspectAgyTranscript(transcriptPath: string): AgyTranscriptInsight | nu
       tokensUsed,
       openBgTasks,
       finishedBgShortIds: Array.from(finishedBgShort),
+      daemonBgShortIds: Array.from(daemonBgShort),
     };
     if (transcriptInsightCache.size > 240) {
       transcriptInsightCache.clear();
@@ -392,6 +475,7 @@ export function detectActiveAgyBackgroundTask(params: {
   liveProcCommands?: string[];
   hasLiveTaskChild?: boolean;
   notFullyIdle?: boolean;
+  dbAuthoritativeIdle?: boolean;
 }): { active: boolean; taskIds: string[]; latestLogMs: number; waitingChildProcess: boolean } {
   const {
     homeDir,
@@ -403,11 +487,24 @@ export function detectActiveAgyBackgroundTask(params: {
     liveProcCommands,
     hasLiveTaskChild,
     notFullyIdle,
+    dbAuthoritativeIdle,
   } = params;
+  // When AGY itself flushed CASCADE_RUN_STATUS_IDLE + not_fully_idle=0 at or after the final reply,
+  // any surviving child process / task-*.log (e.g. an IsDaemon dev server) is non-blocking.
+  if (
+    dbAuthoritativeIdle &&
+    insight?.endedWithFinalReply &&
+    (insight.activeTools?.length ?? 0) === 0
+  ) {
+    return { active: false, taskIds: [], latestLogMs: 0, waitingChildProcess: false };
+  }
   const agyRoot = path.join(homeDir, '.gemini', 'antigravity-cli');
   const tasksDir = path.join(agyRoot, 'brain', extId, '.system_generated', 'tasks');
   const lockPath = path.join(agyRoot, 'presence', `${extId}.lock`);
-  const finishedSet = new Set(insight?.finishedBgShortIds ?? []);
+  const finishedSet = new Set([
+    ...(insight?.finishedBgShortIds ?? []),
+    ...(insight?.daemonBgShortIds ?? []),
+  ]);
   const activeIds = new Set<string>();
   let latestLogMs = 0;
   let waitingChildProcess = false;
@@ -1602,6 +1699,13 @@ export class SessionService {
             ? inspectAgyTranscript(transcriptPath)
             : null;
 
+        const dbAuthoritativeIdle =
+          rawStatus.includes('IDLE') &&
+          !notFullyIdle &&
+          !killed &&
+          safeDbLastMs > 0 &&
+          (transcriptStatMs === 0 || safeDbLastMs >= transcriptStatMs - 5_000);
+
         const bgCheck =
           !killed && (roughAgeHours <= 24 || (insight?.openBgTasks.length ?? 0) > 0 || notFullyIdle)
             ? detectActiveAgyBackgroundTask({
@@ -1614,6 +1718,7 @@ export class SessionService {
                 liveProcCommands: this.cachedLiveProcCommands,
                 hasLiveTaskChild: this.cachedLiveTaskChildCids.has(extId),
                 notFullyIdle,
+                dbAuthoritativeIdle,
               })
             : { active: false, taskIds: [], latestLogMs: 0, waitingChildProcess: false };
 

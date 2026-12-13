@@ -658,12 +658,26 @@ export class WatchdogService {
           ? `ssh -t ${sshHost} ${JSON.stringify(rawResume)}`
           : rawResume;
       const wsLabel = s.workspacePath ? path.basename(s.workspacePath) : '默认目录';
+      const actMs = Date.parse(s.lastActivityAt);
+      const prevActMs = prev ? Date.parse(prev.lastActivityAt) : NaN;
+      const isFreshActivity =
+        !Number.isNaN(actMs) && nowMs - actMs >= -15_000 && nowMs - actMs <= 3 * 60_000;
+      const remoteActivityAdvanced =
+        isRemote &&
+        isFreshActivity &&
+        (prev === undefined || (!Number.isNaN(prevActMs) && actMs > prevActMs));
+      const summaryText = String(s.sourceMeta.lastReply || s.preview || '').trim();
 
-      if (!settings.killSwitch && wasRunning && s.status === 'completed' && settings.notifyOnSessionComplete) {
-        const ranSec = prev.observedRunningSinceMs
-          ? Math.max(0, Math.round((nowMs - prev.observedRunningSinceMs) / 1000))
-          : 0;
-        const summaryText = String(s.sourceMeta.lastReply || s.preview || '').trim();
+      if (
+        !settings.killSwitch &&
+        settings.notifyOnSessionComplete &&
+        s.status === 'completed' &&
+        (wasRunning || (remoteActivityAdvanced && summaryText.length >= 24))
+      ) {
+        const ranSec =
+          wasRunning && prev?.observedRunningSinceMs
+            ? Math.max(0, Math.round((nowMs - prev.observedRunningSinceMs) / 1000))
+            : 0;
         // Notify when a meaningful task finishes (ran >= 45s or produced a substantive conclusion)
         if (ranSec >= 45 || summaryText.length >= 24) {
           await this.notifier.notify({
@@ -687,10 +701,11 @@ export class WatchdogService {
         settings.notifyOnWaitingInput &&
         ((wasRunning && (s.status === 'waiting_input' || s.status === 'stalled')) ||
           (s.status === 'waiting_input' &&
-            typeof s.sourceMeta.pendingQuestionId === 'string' &&
-            s.sourceMeta.pendingQuestionId.length > 0 &&
-            prev !== undefined &&
-            prev.pendingQuestionId !== s.sourceMeta.pendingQuestionId))
+            ((typeof s.sourceMeta.pendingQuestionId === 'string' &&
+              s.sourceMeta.pendingQuestionId.length > 0 &&
+              prev !== undefined &&
+              prev.pendingQuestionId !== s.sourceMeta.pendingQuestionId) ||
+              remoteActivityAdvanced)))
       ) {
         const isStalled = s.status === 'stalled';
         const waitAnchor =
