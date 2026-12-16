@@ -1323,6 +1323,417 @@ function findLatestNumericSqlite(dir: string, prefix: string): string | null {
   }
 }
 
+const CLAUDE_LOCAL_META_PREFIX_RE =
+  /^(?:<command-name>|<local-command-|<system-reminder>|This session is being continued from a previous conversation)/i;
+
+function readFileHeadLines(filePath: string, maxLines = 24, maxBytes = 32_768): string[] {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(maxBytes);
+      const bytesRead = fs.readSync(fd, buf, 0, maxBytes, 0);
+      if (bytesRead <= 0) return [];
+      const text = buf.subarray(0, bytesRead).toString('utf8');
+      const lines = text.split('\n');
+      if (bytesRead === maxBytes && lines.length > 1) {
+        lines.pop();
+      }
+      return lines.slice(0, maxLines);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return [];
+  }
+}
+
+export interface ClaudeTranscriptInsight {
+  title: string | null;
+  cwd: string | null;
+  gitBranch: string | null;
+  model: string | null;
+  apiProvider: string | null;
+  lastReply: string | null;
+  lastReplyRaw: string | null;
+  lastRole: 'user' | 'assistant' | null;
+  activeTools: string[];
+  askedQuestionTool: boolean;
+  pendingQuestion: string | null;
+  pendingQuestionId: string | null;
+  endedFinal: boolean;
+  thinkingActive: boolean;
+  waitingForApi: boolean;
+  lastMsgMs: number | null;
+  lastUserMs: number | null;
+  tokensUsed: number;
+  steps: number;
+}
+
+const claudeInsightCache = new Map<
+  string,
+  { mtimeMs: number; size: number; insight: ClaudeTranscriptInsight }
+>();
+
+function extractClaudeMessageParts(msg: Record<string, unknown> | null | undefined): {
+  text: string;
+  tools: Array<{ id: string; name: string; input?: Record<string, unknown> }>;
+  hasToolResult: boolean;
+  hasThinking: boolean;
+} {
+  const content = msg?.content;
+  const texts: string[] = [];
+  const tools: Array<{ id: string; name: string; input?: Record<string, unknown> }> = [];
+  let hasToolResult = false;
+  let hasThinking = false;
+  if (typeof content === 'string') {
+    if (content.trim()) texts.push(content);
+  } else if (Array.isArray(content)) {
+    for (const blk of content) {
+      if (!blk || typeof blk !== 'object') continue;
+      const b = blk as Record<string, unknown>;
+      const bt = b.type;
+      if (bt === 'text' && typeof b.text === 'string' && b.text.trim()) {
+        texts.push(b.text);
+      } else if (bt === 'tool_use' && typeof b.name === 'string' && b.name) {
+        tools.push({
+          id: typeof b.id === 'string' ? b.id : '',
+          name: b.name,
+          input: b.input && typeof b.input === 'object' ? (b.input as Record<string, unknown>) : undefined,
+        });
+      } else if (bt === 'tool_result') {
+        hasToolResult = true;
+      } else if (bt === 'thinking') {
+        hasThinking = true;
+      }
+    }
+  }
+  return { text: texts.join('\n').trim(), tools, hasToolResult, hasThinking };
+}
+
+function extractClaudePendingQuestion(
+  tool: { name: string; input?: Record<string, unknown> }
+): string | null {
+  const inp = tool.input;
+  if (!inp) return tool.name === 'ExitPlanMode' ? '计划已就绪，等待你确认执行' : null;
+  if (Array.isArray(inp.questions) && inp.questions.length > 0) {
+    const qs = inp.questions
+      .map((q) => (q && typeof q === 'object' ? String((q as Record<string, unknown>).question ?? '') : ''))
+      .filter(Boolean);
+    if (qs.length > 0) return cleanSnippet(qs.join(' / '), 260);
+  }
+  if (typeof inp.question === 'string' && inp.question.trim()) {
+    return cleanSnippet(inp.question, 260);
+  }
+  if (typeof inp.plan === 'string' && inp.plan.trim()) {
+    return cleanSnippet(inp.plan, 260);
+  }
+  return tool.name === 'ExitPlanMode' ? '计划已就绪，等待你确认执行' : null;
+}
+
+export function inspectClaudeTranscript(filePath: string): ClaudeTranscriptInsight | null {
+  if (!fs.existsSync(filePath)) return null;
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+  const cached = claudeInsightCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.insight;
+  }
+
+  const head = readFileHeadLines(filePath, 28, 32_768);
+  const tail = readLogTail(filePath, 200, 262_144);
+
+  let customTitle: string | null = null;
+  let agentName: string | null = null;
+  let aiTitle: string | null = null;
+  let summaryTitle: string | null = null;
+  let firstUserTitle: string | null = null;
+  let cwd: string | null = null;
+  let gitBranch: string | null = null;
+  let model: string | null = null;
+  let apiProvider: string | null = null;
+  let lastReply: string | null = null;
+  let lastReplyRaw: string | null = null;
+  let lastRole: 'user' | 'assistant' | null = null;
+  let activeTools: string[] = [];
+  let askedQuestionTool = false;
+  let pendingQuestion: string | null = null;
+  let pendingQuestionId: string | null = null;
+  let endedFinal = false;
+  let thinkingActive = false;
+  let waitingForApi = false;
+  let lastMsgMs: number | null = null;
+  let lastUserMs: number | null = null;
+  let tokensUsed = 0;
+  let steps = 0;
+  const seenMsgIds = new Set<string>();
+
+  const captureMeta = (o: Record<string, unknown>) => {
+    if (typeof o.cwd === 'string' && o.cwd) cwd = normalizeWorkspaceUri(o.cwd);
+    if (typeof o.gitBranch === 'string' && o.gitBranch) gitBranch = o.gitBranch;
+    const ot = o.type;
+    if (ot === 'custom-title' && typeof o.customTitle === 'string' && o.customTitle.trim()) {
+      customTitle = cleanSnippet(o.customTitle, 110);
+    } else if (ot === 'agent-name' && typeof o.agentName === 'string' && o.agentName.trim()) {
+      agentName = cleanSnippet(o.agentName, 110);
+    } else if (ot === 'ai-title' && typeof o.aiTitle === 'string' && o.aiTitle.trim()) {
+      aiTitle = cleanSnippet(o.aiTitle, 110);
+    } else if (ot === 'summary' && typeof o.summary === 'string' && o.summary.trim()) {
+      summaryTitle = cleanSnippet(o.summary, 110);
+    } else if (ot === 'api-request-route' && typeof o.provider === 'string' && o.provider.trim()) {
+      apiProvider = o.provider.trim();
+    }
+  };
+
+  for (const line of head) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const o = JSON.parse(line) as Record<string, unknown>;
+      captureMeta(o);
+      if (o.type === 'user' && !firstUserTitle && !o.isMeta && !o.isSidechain) {
+        const { text } = extractClaudeMessageParts(o.message as Record<string, unknown> | undefined);
+        if (text && !CLAUDE_LOCAL_META_PREFIX_RE.test(text.trimStart())) {
+          const cleaned = cleanSnippet(text, 110)
+            .replace(/^\[本条是话题内的回复[^\]]*\]\s*/, '')
+            .trim();
+          if (cleaned && !cleaned.startsWith('tool_result')) {
+            firstUserTitle = cleaned;
+          }
+        }
+      }
+    } catch {
+      // ignore malformed head line
+    }
+  }
+
+  for (const line of tail) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const o = JSON.parse(line) as Record<string, unknown>;
+      captureMeta(o);
+      const ot = o.type;
+      const rawTs = typeof o.timestamp === 'string' ? Date.parse(o.timestamp) : NaN;
+      const msgMs = Number.isNaN(rawTs) ? null : rawTs;
+
+      if (ot === 'user') {
+        if (o.isMeta || o.isSidechain) continue;
+        const { text, hasToolResult } = extractClaudeMessageParts(
+          o.message as Record<string, unknown> | undefined
+        );
+        if (!hasToolResult && (!text || CLAUDE_LOCAL_META_PREFIX_RE.test(text.trimStart()))) {
+          continue;
+        }
+        if (!firstUserTitle && !hasToolResult && text) {
+          const cleaned = cleanSnippet(text, 110)
+            .replace(/^\[本条是话题内的回复[^\]]*\]\s*/, '')
+            .trim();
+          if (cleaned) firstUserTitle = cleaned;
+        }
+        steps += 1;
+        lastRole = 'user';
+        endedFinal = false;
+        thinkingActive = false;
+        waitingForApi = false;
+        if (hasToolResult) {
+          askedQuestionTool = false;
+          pendingQuestion = null;
+          pendingQuestionId = null;
+        }
+        if (msgMs !== null) {
+          lastMsgMs = lastMsgMs === null ? msgMs : Math.max(lastMsgMs, msgMs);
+          if (!hasToolResult) {
+            lastUserMs = lastUserMs === null ? msgMs : Math.max(lastUserMs, msgMs);
+          }
+        }
+      } else if (ot === 'api-request') {
+        if (!endedFinal) {
+          waitingForApi = true;
+          if (msgMs !== null) {
+            lastMsgMs = lastMsgMs === null ? msgMs : Math.max(lastMsgMs, msgMs);
+          }
+        }
+      } else if (ot === 'assistant') {
+        if (o.isSidechain) continue;
+        steps += 1;
+        lastRole = 'assistant';
+        const msg = (o.message && typeof o.message === 'object'
+          ? o.message
+          : {}) as Record<string, unknown>;
+        const stopReason = typeof msg.stop_reason === 'string' ? msg.stop_reason.trim() : '';
+        if (typeof msg.model === 'string' && msg.model && (msg.model !== '<synthetic>' || !model)) {
+          model = msg.model;
+        }
+        const msgId = typeof msg.id === 'string' && msg.id ? msg.id : '';
+        const u = (msg.usage && typeof msg.usage === 'object'
+          ? msg.usage
+          : null) as Record<string, unknown> | null;
+        if (u && (!msgId || !seenMsgIds.has(msgId))) {
+          if (msgId) seenMsgIds.add(msgId);
+          tokensUsed +=
+            (Number(u.input_tokens ?? 0) || 0) +
+            (Number(u.output_tokens ?? 0) || 0) +
+            (Number(u.cache_read_input_tokens ?? 0) || 0) +
+            (Number(u.cache_creation_input_tokens ?? 0) || 0);
+        }
+        const { text, tools, hasThinking } = extractClaudeMessageParts(msg);
+        if (msgMs !== null) {
+          lastMsgMs = lastMsgMs === null ? msgMs : Math.max(lastMsgMs, msgMs);
+        }
+        if (text && text !== 'BOTMUX_NOTHING_TO_SEND' && text !== 'NO_REPLY') {
+          lastReplyRaw = text;
+          lastReply = cleanSnippet(text, 280);
+        }
+        if (tools.length > 0) {
+          activeTools = tools.map((t) => t.name);
+          const qTool = tools.find((t) => t.name === 'AskUserQuestion' || t.name === 'ExitPlanMode');
+          askedQuestionTool = Boolean(qTool);
+          if (qTool) {
+            pendingQuestion = extractClaudePendingQuestion(qTool);
+            pendingQuestionId = qTool.id || `${qTool.name}:${msgMs ?? stat.mtimeMs}`;
+          } else {
+            pendingQuestion = null;
+            pendingQuestionId = null;
+          }
+          endedFinal = false;
+          thinkingActive = false;
+          waitingForApi = false;
+        } else if (stopReason === 'tool_use' || (hasThinking && !text && !stopReason)) {
+          // Claude Code v2.1 often writes the thinking block as its own assistant entry right before tool_use
+          endedFinal = false;
+          thinkingActive = true;
+          waitingForApi = false;
+        } else {
+          activeTools = [];
+          askedQuestionTool = false;
+          pendingQuestion = null;
+          pendingQuestionId = null;
+          waitingForApi = false;
+          if (text || ['end_turn', 'stop_sequence', 'max_tokens'].includes(stopReason)) {
+            endedFinal = true;
+            thinkingActive = false;
+          } else {
+            endedFinal = false;
+            thinkingActive = true;
+          }
+        }
+      } else if (ot === 'system' && o.subtype === 'turn_duration') {
+        endedFinal = true;
+        activeTools = [];
+        askedQuestionTool = false;
+        pendingQuestion = null;
+        pendingQuestionId = null;
+        thinkingActive = false;
+        waitingForApi = false;
+        if (msgMs !== null) {
+          lastMsgMs = lastMsgMs === null ? msgMs : Math.max(lastMsgMs, msgMs);
+        }
+      } else if (ot === 'progress') {
+        if (!endedFinal && (activeTools.length > 0 || waitingForApi) && msgMs !== null) {
+          lastMsgMs = lastMsgMs === null ? msgMs : Math.max(lastMsgMs, msgMs);
+        }
+      }
+    } catch {
+      // ignore malformed tail line
+    }
+  }
+
+  const insight: ClaudeTranscriptInsight = {
+    title: customTitle || agentName || aiTitle || summaryTitle || firstUserTitle,
+    cwd,
+    gitBranch,
+    model,
+    apiProvider,
+    lastReply,
+    lastReplyRaw,
+    lastRole,
+    activeTools,
+    askedQuestionTool,
+    pendingQuestion,
+    pendingQuestionId,
+    endedFinal,
+    thinkingActive,
+    waitingForApi,
+    lastMsgMs,
+    lastUserMs,
+    tokensUsed,
+    steps,
+  };
+  if (claudeInsightCache.size > 200) {
+    claudeInsightCache.clear();
+  }
+  claudeInsightCache.set(filePath, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    insight,
+  });
+  return insight;
+}
+
+const CLAUDE_HELPER_CHILD_RE =
+  /orca_entry\.py|claude-agent-view|mcp(?:[-_ ]?server|\s+serve|\b)|-mcp\b|mcp\.m?js\b|statusline|context-mode.*server\.m?js/i;
+
+export function findClaudeLiveTaskChildSessionIds(psOutput: string, sessionsDir: string): Set<string> {
+  const result = new Set<string>();
+  if (!psOutput || !fs.existsSync(sessionsDir)) return result;
+
+  const pidToSid = new Map<number, string>();
+  try {
+    for (const fn of fs.readdirSync(sessionsDir)) {
+      if (!fn.endsWith('.json')) continue;
+      try {
+        const obj = JSON.parse(fs.readFileSync(path.join(sessionsDir, fn), 'utf8')) as {
+          pid?: number;
+          sessionId?: string;
+        };
+        if (typeof obj.pid === 'number' && typeof obj.sessionId === 'string' && obj.sessionId) {
+          pidToSid.set(obj.pid, obj.sessionId);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    return result;
+  }
+  if (pidToSid.size === 0) return result;
+
+  type SimplePsRow = { pid: number; ppid: number; tty: string; stat: string; args: string };
+  const childrenByPpid = new Map<number, SimplePsRow[]>();
+  const procsByPid = new Map<number, SimplePsRow>();
+  for (const line of psOutput.split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/);
+    if (!m) continue;
+    const row: SimplePsRow = {
+      pid: Number(m[1]),
+      ppid: Number(m[2]),
+      tty: m[3],
+      stat: m[4],
+      args: m[5].trim(),
+    };
+    procsByPid.set(row.pid, row);
+    const list = childrenByPpid.get(row.ppid);
+    if (list) list.push(row);
+    else childrenByPpid.set(row.ppid, [row]);
+  }
+
+  for (const [pid, sid] of pidToSid) {
+    const parent = procsByPid.get(pid);
+    if (!parent) continue;
+    const kids = childrenByPpid.get(pid) ?? [];
+    const hasTaskChild = kids.some(
+      (c) =>
+        !/^[ZT]/i.test(c.stat) &&
+        !CLAUDE_HELPER_CHILD_RE.test(c.args) &&
+        isActiveAgyTaskChild(parent, c)
+    );
+    if (hasTaskChild) result.add(sid);
+  }
+  return result;
+}
+
 export class SessionService {
   private lastRefreshMs = 0;
   private lastFingerprint = '';
@@ -1330,6 +1741,7 @@ export class SessionService {
   private cachedLiveTaskChildCids = new Set<string>();
   private cachedCodexLockedTids = new Set<string>();
   private cachedCodexTaskChildTids = new Set<string>();
+  private cachedClaudeTaskChildSids = new Set<string>();
 
   constructor(
     private readonly appDb: AppDatabase,
@@ -1545,9 +1957,10 @@ export class SessionService {
     const collected: AgentSession[] = [
       ...this.collectAgySessions(stalledMin),
       ...this.collectCodexSessions(stalledMin),
+      ...this.collectClaudeSessions(),
       ...this.collectOrcaWorkspaces(),
     ];
-    const changed = this.persistCollected(collected, ['agy', 'codex', 'orca']);
+    const changed = this.persistCollected(collected, ['agy', 'codex', 'claude', 'orca']);
     return {
       sessions: this.list(),
       changed,
@@ -1586,9 +1999,11 @@ export class SessionService {
       this.cachedLiveTaskChildCids = new Set<string>();
       this.cachedCodexLockedTids = new Set<string>();
       this.cachedCodexTaskChildTids = new Set<string>();
+      this.cachedClaudeTaskChildSids = new Set<string>();
       const collected: AgentSession[] = [
         ...this.collectAgySessions(stalledMin),
         ...this.collectCodexSessions(stalledMin),
+        ...this.collectClaudeSessions(),
         ...botmuxSessions,
         ...this.collectOrcaWorkspaces(),
       ];
@@ -1615,10 +2030,15 @@ export class SessionService {
         : { lockedTids: new Set<string>(), taskChildTids: new Set<string>() };
       this.cachedCodexLockedTids = codexLocks.lockedTids;
       this.cachedCodexTaskChildTids = codexLocks.taskChildTids;
+      this.cachedClaudeTaskChildSids = findClaudeLiveTaskChildSessionIds(
+        psRes.stdout,
+        path.join(this.homeDir, '.claude', 'sessions')
+      );
     }
     const collected: AgentSession[] = [
       ...this.collectAgySessions(stalledMin),
       ...this.collectCodexSessions(stalledMin),
+      ...this.collectClaudeSessions(),
       ...botmuxSessions,
       ...this.collectOrcaWorkspaces(),
     ];
@@ -2247,6 +2667,139 @@ export class SessionService {
     return results;
   }
 
+  private collectClaudeSessions(): AgentSession[] {
+    const projectsDir = path.join(this.homeDir, '.claude', 'projects');
+    if (!fs.existsSync(projectsDir)) return [];
+
+    const nowMs = Date.now();
+    const cutoffMs = nowMs - 72 * 3600_000;
+    const candidates: Array<{ fp: string; extId: string; mtimeMs: number }> = [];
+
+    try {
+      for (const proj of fs.readdirSync(projectsDir)) {
+        const pdir = path.join(projectsDir, proj);
+        let pst: fs.Stats;
+        try {
+          pst = fs.statSync(pdir);
+        } catch {
+          continue;
+        }
+        if (!pst.isDirectory()) continue;
+        for (const fn of fs.readdirSync(pdir)) {
+          if (!fn.endsWith('.jsonl') || fn.startsWith('agent-')) continue;
+          const fp = path.join(pdir, fn);
+          try {
+            const st = fs.statSync(fp);
+            if (st.isFile() && st.size > 100 && st.mtimeMs >= cutoffMs) {
+              candidates.push({ fp, extId: fn.slice(0, -6), mtimeMs: st.mtimeMs });
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      return [];
+    }
+
+    // Also include live PID->cwd map from ~/.claude/sessions/*.json as workspace fallback
+    const liveSessionCwd = new Map<string, string>();
+    const sessionsDir = path.join(this.homeDir, '.claude', 'sessions');
+    if (fs.existsSync(sessionsDir)) {
+      try {
+        for (const fn of fs.readdirSync(sessionsDir)) {
+          if (!fn.endsWith('.json')) continue;
+          try {
+            const obj = JSON.parse(fs.readFileSync(path.join(sessionsDir, fn), 'utf8')) as {
+              sessionId?: string;
+              cwd?: string;
+            };
+            if (obj.sessionId && obj.cwd) {
+              liveSessionCwd.set(obj.sessionId, normalizeWorkspaceUri(obj.cwd) ?? obj.cwd);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const results: AgentSession[] = [];
+    for (const item of candidates.slice(0, 40)) {
+      const ins = inspectClaudeTranscript(item.fp);
+      if (!ins) continue;
+      const effectiveMs = ins.lastMsgMs;
+      const ageSec = effectiveMs !== null ? Math.max(0, (nowMs - effectiveMs) / 1000) : Infinity;
+      const ageMin = ageSec / 60;
+      const hasLiveChild = this.cachedClaudeTaskChildSids.has(item.extId);
+
+      let status: SessionStatus = 'idle';
+      if (effectiveMs !== null) {
+        if (ins.askedQuestionTool && ageMin <= 720) {
+          status = 'waiting_input';
+        } else if (
+          !ins.endedFinal &&
+          ((ins.activeTools.length > 0 && (ageSec <= 180 || hasLiveChild)) ||
+            (ins.lastRole === 'user' && ageSec <= 120) ||
+            (ins.waitingForApi && ageSec <= 180) ||
+            (ins.thinkingActive && ageSec <= 90))
+        ) {
+          status = 'running';
+        } else if (ageMin <= 1440) {
+          if (ins.lastReplyRaw && ageMin <= 360 && isReplyAskingForInput(ins.lastReplyRaw)) {
+            status = 'waiting_input';
+          } else if (ins.lastReply || ins.steps >= 2) {
+            status = 'completed';
+          }
+        }
+      }
+
+      const workspacePath = ins.cwd || liveSessionCwd.get(item.extId) || null;
+      const title =
+        ins.title || (workspacePath ? path.basename(workspacePath) : item.extId.slice(0, 12));
+      const modelLabel = ins.model || 'Claude Code';
+      let preview = ins.lastReply || '';
+      if (status === 'waiting_input' && ins.pendingQuestion) {
+        preview = `待回答: ${ins.pendingQuestion}`;
+      } else if (status === 'running' && ins.activeTools.length > 0) {
+        preview = `正在调用 ${ins.activeTools.slice(0, 3).join(', ')}`;
+      } else if (status === 'running' && (ins.waitingForApi || ins.thinkingActive)) {
+        preview = `模型推理中 (${modelLabel})`;
+      }
+
+      results.push({
+        id: `claude:${item.extId}`,
+        runtime: 'claude',
+        externalId: item.extId,
+        title,
+        preview,
+        workspacePath,
+        status,
+        model: modelLabel,
+        gitBranch: ins.gitBranch,
+        stepCount: ins.steps,
+        tokensUsed: ins.tokensUsed,
+        lastActivityAt: new Date(effectiveMs ?? item.mtimeMs).toISOString(),
+        lastUserInputAt: ins.lastUserMs ? new Date(ins.lastUserMs).toISOString() : null,
+        linkedTaskId: null,
+        sourceMeta: {
+          lastReply: ins.lastReply,
+          activeTools: ins.activeTools,
+          pendingQuestion: ins.pendingQuestion,
+          pendingQuestionId: ins.pendingQuestionId,
+          waitingChildProcess: hasLiveChild,
+          apiProvider: ins.apiProvider,
+          transcriptPath: item.fp,
+          transcriptFormat: 'claude_jsonl',
+        },
+      });
+    }
+    return results;
+  }
+
   list(filters: {
     runtime?: RuntimeKind;
     status?: SessionStatus;
@@ -2344,9 +2897,35 @@ export class SessionService {
     ) {
       const lines = readLogTail(transcriptPath, 60, 150_000);
       const isCodexJsonl = session.sourceMeta.transcriptFormat === 'codex_jsonl';
+      const isClaudeJsonl = session.sourceMeta.transcriptFormat === 'claude_jsonl';
       for (const line of lines) {
         if (!line.startsWith('{')) continue;
         try {
+          if (isClaudeJsonl) {
+            const cl = JSON.parse(line) as Record<string, unknown>;
+            const ot = cl.type;
+            if ((ot !== 'user' && ot !== 'assistant') || cl.isMeta || cl.isSidechain) continue;
+            const timeTag =
+              typeof cl.timestamp === 'string'
+                ? new Date(cl.timestamp).toLocaleTimeString('zh-CN', { hour12: false })
+                : '';
+            const { text, tools, hasToolResult } = extractClaudeMessageParts(
+              cl.message as Record<string, unknown> | undefined
+            );
+            if (ot === 'user') {
+              if (!hasToolResult && text && !CLAUDE_LOCAL_META_PREFIX_RE.test(text.trimStart())) {
+                const txt = cleanSnippet(text, 280);
+                if (txt) recentTranscript.push(`[${timeTag} 你] ${txt}`);
+              }
+            } else if (ot === 'assistant') {
+              if (text) {
+                recentTranscript.push(`[${timeTag} 助手] ${cleanSnippet(text, 360)}`);
+              } else if (tools.length > 0) {
+                recentTranscript.push(`[${timeTag} 工具] ${tools.map((t) => t.name).join(', ')}`);
+              }
+            }
+            continue;
+          }
           if (isCodexJsonl) {
             const co = JSON.parse(line) as {
               timestamp?: string;

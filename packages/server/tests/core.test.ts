@@ -8,6 +8,7 @@ import {
   createAgyAdapter,
   createBotmuxAdapter,
   createCcConnectAdapter,
+  createClaudeAdapter,
   createOrcaAdapter,
   RuntimeRegistryService,
 } from '../src/adapters/runtimeAdapters.js';
@@ -37,6 +38,8 @@ import {
   parseCodexRolloutTail,
   findCodexLockStates,
   findCodexTurnPendingQuestions,
+  findClaudeLiveTaskChildSessionIds,
+  inspectClaudeTranscript,
   normalizeWorkspaceUri,
 } from '../src/services/sessionService.js';
 import {
@@ -3052,5 +3055,201 @@ describe('AGY IsDaemon parallel tool calls, authoritative idle state & remote qu
     );
     expect(notifySpy).toHaveBeenCalledTimes(1);
     appDb.close();
+  });
+});
+
+describe('Local Claude Code harness & customEndpoint proxy session monitoring', () => {
+  it('collects local Claude sessions with custom-title, proxy model, api-request liveness, AskUserQuestion, deduped usage, and matches remote probe', async () => {
+    const tmpHome = makeTempHome();
+    const claudeDir = path.join(tmpHome, '.claude');
+    const projDir = path.join(claudeDir, 'projects', '-demo-workspace');
+    const sessDir = path.join(claudeDir, 'sessions');
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.mkdirSync(sessDir, { recursive: true });
+
+    const nowMs = Date.now();
+    const freshIso = new Date(nowMs - 10_000).toISOString();
+    const doneIso = new Date(nowMs - 5 * 60_000).toISOString();
+
+    const sidRun = 'cc111111-1111-4111-8111-111111111111';
+    const sidApiWait = 'cc222222-2222-4222-8222-222222222222';
+    const sidDone = 'cc333333-3333-4333-8333-333333333333';
+    const sidAsk = 'cc444444-4444-4444-8444-444444444444';
+
+    const writeJsonl = (sid: string, entries: object[]) => {
+      fs.writeFileSync(
+        path.join(projDir, `${sid}.jsonl`),
+        entries.map((e) => JSON.stringify(e)).join('\n') + '\n'
+      );
+    };
+
+    // 1. Active tool_use session via customEndpoint proxy model with split thinking + tool_use sharing msg.id
+    writeJsonl(sidRun, [
+      { type: 'user', timestamp: freshIso, cwd: '/work/demo-app', gitBranch: 'feat/proxy', message: { content: 'Investigate metric drift' } },
+      { type: 'custom-title', customTitle: 'Proxy Harness Session', sessionId: sidRun },
+      { type: 'ai-title', aiTitle: 'Auto Generated Title', sessionId: sidRun },
+      { type: 'api-request-route', provider: 'customEndpoint', credential: 'token', sessionId: sidRun },
+      {
+        type: 'assistant',
+        timestamp: freshIso,
+        message: {
+          id: 'msg_split_1',
+          model: 'custom-proxy/ds-v41-flash',
+          stop_reason: 'tool_use',
+          usage: { input_tokens: 100_000, output_tokens: 4_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+          content: [{ type: 'thinking', thinking: 'Checking query...' }],
+        },
+      },
+      {
+        type: 'assistant',
+        timestamp: freshIso,
+        message: {
+          id: 'msg_split_1',
+          model: 'custom-proxy/ds-v41-flash',
+          stop_reason: 'tool_use',
+          usage: { input_tokens: 100_000, output_tokens: 4_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+          content: [{ type: 'tool_use', id: 'tu_1', name: 'Bash', input: { command: 'python3 check.py' } }],
+        },
+      },
+    ]);
+
+    // 2. Session waiting on slow upstream api-request
+    writeJsonl(sidApiWait, [
+      { type: 'user', timestamp: freshIso, cwd: '/work/demo-app', message: { content: 'Run deep reasoning analysis' } },
+      { type: 'ai-title', aiTitle: 'Deep Reasoning Task', sessionId: sidApiWait },
+      { type: 'api-request', timestamp: freshIso },
+    ]);
+
+    // 3. Completed session with trailing metadata flushes (must stay completed, NOT ghost running)
+    writeJsonl(sidDone, [
+      { type: 'user', timestamp: doneIso, cwd: '/work/demo-app', message: { content: 'Summarize architecture' } },
+      {
+        type: 'assistant',
+        timestamp: doneIso,
+        message: {
+          id: 'msg_done_1',
+          model: 'custom-proxy/ds-v41-flash',
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 12_000, output_tokens: 800 },
+          content: [{ type: 'text', text: '架构梳理已完成，所有模块边界清晰。' }],
+        },
+      },
+      { type: 'system', subtype: 'turn_duration', timestamp: doneIso },
+      { type: 'cost-state' },
+      { type: 'last-prompt', lastPrompt: 'Summarize architecture' },
+      { type: 'api-request-route', provider: 'customEndpoint' },
+    ]);
+
+    // 4. Waiting on AskUserQuestion
+    writeJsonl(sidAsk, [
+      { type: 'user', timestamp: freshIso, cwd: '/work/demo-app', message: { content: 'Refactor DB layer' } },
+      {
+        type: 'assistant',
+        timestamp: freshIso,
+        message: {
+          id: 'msg_ask_1',
+          model: 'custom-proxy/ds-v41-flash',
+          stop_reason: 'tool_use',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'tu_ask_1',
+              name: 'AskUserQuestion',
+              input: { questions: [{ question: '是否允许直接重建索引？' }] },
+            },
+          ],
+        },
+      },
+    ]);
+
+    // Write live ~/.claude/sessions/<pid>.json for adapter & child-process detection
+    fs.writeFileSync(
+      path.join(sessDir, '20316.json'),
+      JSON.stringify({ pid: 20316, sessionId: sidRun, cwd: '/work/demo-app', version: '2.1.347' })
+    );
+
+    // Inspect helper & child process detection
+    const insRun = inspectClaudeTranscript(path.join(projDir, `${sidRun}.jsonl`));
+    expect(insRun?.title).toBe('Proxy Harness Session');
+    expect(insRun?.tokensUsed).toBe(104_000); // deduped across split msg_split_1!
+    expect(insRun?.apiProvider).toBe('customEndpoint');
+
+    const psFake = [
+      '  PID  PPID TTY      STAT COMMAND',
+      '20281 20046 ttys036  S+   /Applications/Orca.app/Contents/MacOS/Orca Agents cli/index.js claude-teams --dangerously-skip-permissions',
+      '20316 20281 ttys036  S+   claude --teammate-mode auto --dangerously-skip-permissions',
+      '20386 20316 ttys036  S+   python3 /Users/demo/.local/share/kb/orca_entry.py --stdio claude',
+      '20999 20316 ttys040  Ss+  bash -c python3 long_query.py',
+    ].join('\n');
+    expect(findClaudeLiveTaskChildSessionIds(psFake, sessDir).has(sidRun)).toBe(true);
+
+    // Local RuntimeAdapter
+    const claudeAdapter = createClaudeAdapter(tmpHome);
+    const snap = await claudeAdapter.collect([
+      { pid: 20281, ppid: 20046, etimeSec: 120, cpuPercent: 0.1, memoryMb: 40, command: '/Applications/Orca.app/cli/index.js claude-teams' },
+      { pid: 20316, ppid: 20281, etimeSec: 120, cpuPercent: 2.5, memoryMb: 180, command: 'claude --teammate-mode auto --dangerously-skip-permissions' },
+      { pid: 20386, ppid: 20316, etimeSec: 120, cpuPercent: 0.1, memoryMb: 30, command: 'python3 orca_entry.py --stdio claude' },
+    ]);
+    expect(snap.id).toBe('claude');
+    expect(snap.health).toBe('busy');
+    expect(snap.pids).toEqual([20316]);
+    expect(snap.version).toBe('v2.1.347');
+
+    // Absent ~/.claude degrades gracefully to unknown
+    const emptyHome = makeTempHome();
+    const emptySnap = await createClaudeAdapter(emptyHome).collect([]);
+    expect(emptySnap.health).toBe('unknown');
+
+    // Local SessionService.refreshFast() & getDetail()
+    const appDb = createDatabase(':memory:');
+    const svc = new SessionService(appDb, tmpHome);
+    const fast = svc.refreshFast();
+    const sRun = fast.sessions.find((s) => s.id === `claude:${sidRun}`);
+    expect(sRun?.status).toBe('running');
+    expect(sRun?.title).toBe('Proxy Harness Session');
+    expect(sRun?.model).toBe('custom-proxy/ds-v41-flash');
+    expect(sRun?.preview).toContain('Bash');
+    expect(sRun?.tokensUsed).toBe(104_000);
+
+    const sApi = fast.sessions.find((s) => s.id === `claude:${sidApiWait}`);
+    expect(sApi?.status).toBe('running');
+    expect(sApi?.title).toBe('Deep Reasoning Task');
+    expect(sApi?.preview).toContain('模型推理中');
+
+    const sDone = fast.sessions.find((s) => s.id === `claude:${sidDone}`);
+    expect(sDone?.status).toBe('completed');
+    expect(sDone?.preview).toContain('架构梳理已完成');
+
+    const sAsk = fast.sessions.find((s) => s.id === `claude:${sidAsk}`);
+    expect(sAsk?.status).toBe('waiting_input');
+    expect(sAsk?.preview).toContain('是否允许直接重建索引');
+
+    const detail = svc.getDetail(`claude:${sidDone}`);
+    expect(detail?.recentTranscript.some((l) => l.includes('Summarize architecture'))).toBe(true);
+    expect(detail?.recentTranscript.some((l) => l.includes('架构梳理已完成'))).toBe(true);
+    appDb.close();
+
+    // Remote REMOTE_PROBE_PY parity check
+    const pyRes = spawnSync('python3', ['-c', REMOTE_PROBE_PY], {
+      env: { ...process.env, HOME: tmpHome },
+      encoding: 'utf8',
+    });
+    expect(pyRes.status).toBe(0);
+    const pyOut = pyRes.stdout.trim();
+    const pyText = pyOut.startsWith('GZIP:')
+      ? gunzipSync(Buffer.from(pyOut.slice(5).trim(), 'base64')).toString('utf8')
+      : pyOut;
+    const pyJson = JSON.parse(pyText) as {
+      ok: boolean;
+      sessions: Array<{ runtime: string; externalId: string; status: string; title: string; tokensUsed: number }>;
+    };
+    expect(pyJson.ok).toBe(true);
+    const rRun = pyJson.sessions.find((s) => s.externalId === sidRun);
+    expect(rRun?.status).toBe('running');
+    expect(rRun?.title).toBe('Proxy Harness Session');
+    expect(rRun?.tokensUsed).toBe(104_000);
+    expect(pyJson.sessions.find((s) => s.externalId === sidApiWait)?.status).toBe('running');
+    expect(pyJson.sessions.find((s) => s.externalId === sidDone)?.status).toBe('completed');
+    expect(pyJson.sessions.find((s) => s.externalId === sidAsk)?.status).toBe('waiting_input');
   });
 });

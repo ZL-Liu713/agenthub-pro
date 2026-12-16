@@ -623,6 +623,152 @@ export function createCcConnectAdapter(homeDir = os.homedir()): RuntimeAdapter {
   };
 }
 
+export function createClaudeAdapter(homeDir = os.homedir()): RuntimeAdapter {
+  return {
+    id: 'claude',
+    name: 'Claude Code',
+    async collect(processes) {
+      const now = new Date().toISOString();
+      const claudeDir = path.join(homeDir, '.claude');
+      const projectsDir = path.join(claudeDir, 'projects');
+      const sessionsDir = path.join(claudeDir, 'sessions');
+      const procs = processes.filter(
+        (p) =>
+          /(?:^|[\\/\s"])claude(?:\.exe)?(?:["\s]|$)/i.test(p.command) &&
+          !/claude-teams|orca_entry\.py|claude-agent-view|AgentHub_Pro|agenthub-pro/i.test(p.command)
+      );
+      const procMeta = summarizeProcesses(procs);
+
+      const claudeInstalled = fs.existsSync(claudeDir);
+      if (!claudeInstalled && procs.length === 0) {
+        return {
+          id: 'claude',
+          name: 'Claude Code',
+          health: 'unknown',
+          pid: null,
+          pids: [],
+          uptimeSec: null,
+          cpuPercent: 0,
+          memoryMb: 0,
+          activeSessions: 0,
+          recentErrors1h: 0,
+          defaultModel: null,
+          version: null,
+          lastHeartbeatAt: null,
+          summary: '未检测到本地 Claude Code',
+          details: { installed: false },
+          checkedAt: now,
+        };
+      }
+
+      let totalSessions = 0;
+      let activeSessions = 0;
+      let latestMs = 0;
+      const activeCutoffMs = Date.now() - 3 * 60_000;
+      if (fs.existsSync(projectsDir)) {
+        try {
+          for (const proj of fs.readdirSync(projectsDir)) {
+            const pdir = path.join(projectsDir, proj);
+            let pst: fs.Stats;
+            try {
+              pst = fs.statSync(pdir);
+            } catch {
+              continue;
+            }
+            if (!pst.isDirectory()) continue;
+            for (const fn of fs.readdirSync(pdir)) {
+              if (!fn.endsWith('.jsonl') || fn.startsWith('agent-')) continue;
+              try {
+                const st = fs.statSync(path.join(pdir, fn));
+                if (st.size <= 100) continue;
+                totalSessions += 1;
+                if (st.mtimeMs > latestMs) latestMs = st.mtimeMs;
+                if (st.mtimeMs >= activeCutoffMs) activeSessions += 1;
+              } catch {
+                // ignore
+              }
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      let version: string | null = null;
+      let liveSessionFiles = 0;
+      if (fs.existsSync(sessionsDir)) {
+        try {
+          const livePids = new Set(procs.map((p) => p.pid));
+          for (const fn of fs.readdirSync(sessionsDir)) {
+            if (!fn.endsWith('.json')) continue;
+            try {
+              const obj = JSON.parse(fs.readFileSync(path.join(sessionsDir, fn), 'utf8')) as {
+                pid?: number;
+                version?: string;
+              };
+              if (obj.version && !version) version = String(obj.version);
+              if (typeof obj.pid === 'number' && livePids.has(obj.pid)) {
+                liveSessionFiles += 1;
+              }
+            } catch {
+              // ignore
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      let defaultModel: string | null = null;
+      const settingsPath = path.join(claudeDir, 'settings.json');
+      if (fs.existsSync(settingsPath)) {
+        try {
+          const cfg = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as {
+            model?: string;
+            env?: Record<string, string>;
+          };
+          defaultModel =
+            cfg.model ||
+            cfg.env?.ANTHROPIC_MODEL ||
+            cfg.env?.CLAUDE_MODEL ||
+            null;
+        } catch {
+          // ignore
+        }
+      }
+
+      const health: RuntimeHealth =
+        procs.length > 0 ? (activeSessions > 0 ? 'busy' : 'healthy') : 'healthy';
+
+      return {
+        id: 'claude',
+        name: 'Claude Code',
+        health,
+        pid: procMeta.pid,
+        pids: procMeta.pids,
+        uptimeSec: procMeta.uptimeSec,
+        cpuPercent: procMeta.cpuPercent,
+        memoryMb: procMeta.memoryMb,
+        activeSessions,
+        recentErrors1h: 0,
+        defaultModel,
+        version: version ? `v${version}` : 'CLI',
+        lastHeartbeatAt: latestMs > 0 ? new Date(latestMs).toISOString() : null,
+        summary:
+          procs.length > 0
+            ? `${procs.length} 个 CLI 进程${activeSessions > 0 ? ` (${activeSessions} 活跃)` : ''} | 历史会话 ${totalSessions}`
+            : `已安装 | 历史会话 ${totalSessions}`,
+        details: {
+          totalSessions,
+          liveSessionFiles,
+          processCount: procs.length,
+        },
+        checkedAt: now,
+      };
+    },
+  };
+}
+
 export class RuntimeRegistryService {
   private readonly adapters: RuntimeAdapter[];
 
@@ -633,6 +779,7 @@ export class RuntimeRegistryService {
     this.adapters = adapters ?? [
       createAgyAdapter(),
       createCodexAdapter(),
+      createClaudeAdapter(),
       createOrcaAdapter(),
       createBotmuxAdapter(),
       createCcConnectAdapter(),

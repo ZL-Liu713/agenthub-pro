@@ -1835,17 +1835,24 @@ export class HistoryService {
               continue;
             }
             let ws: string | null = null;
+            let customTitle = '';
+            let aiTitle = '';
             let firstUser = '';
             let model = 'Claude';
             let pending = false;
             let pendingDate = '';
+            const seenMsgIds = new Set<string>();
             for (const line of content.split('\n')) {
               if (!line.startsWith('{')) continue;
               if (
                 !line.includes('"type":"user"') &&
                 !line.includes('"type":"assistant"') &&
+                !line.includes('"type":"custom-title"') &&
+                !line.includes('"type":"ai-title"') &&
                 !line.includes('"type": "user"') &&
-                !line.includes('"type": "assistant"')
+                !line.includes('"type": "assistant"') &&
+                !line.includes('"type": "custom-title"') &&
+                !line.includes('"type": "ai-title"')
               ) {
                 continue;
               }
@@ -1854,10 +1861,13 @@ export class HistoryService {
                 const o = JSON.parse(line) as {
                   type?: string;
                   cwd?: string;
+                  customTitle?: string;
+                  aiTitle?: string;
                   isMeta?: boolean;
                   isSidechain?: boolean;
                   timestamp?: string;
                   message?: {
+                    id?: string;
                     model?: string;
                     content?: string | Array<{ type?: string; text?: string }>;
                     usage?: {
@@ -1868,6 +1878,14 @@ export class HistoryService {
                     };
                   };
                 };
+                if (o.type === 'custom-title' && o.customTitle?.trim()) {
+                  customTitle = cleanText(o.customTitle, 110);
+                  continue;
+                }
+                if (o.type === 'ai-title' && o.aiTitle?.trim()) {
+                  aiTitle = cleanText(o.aiTitle, 110);
+                  continue;
+                }
                 if (!ws && o.cwd) ws = normalizeWorkspaceUri(o.cwd);
                 const parsedMs = o.timestamp ? Date.parse(o.timestamp) : NaN;
                 if (Number.isNaN(parsedMs) || parsedMs < hardMinMs) continue;
@@ -1875,7 +1893,9 @@ export class HistoryService {
                 const d = toShanghaiDate(tsMs);
                 if (!d) continue;
                 const msg = o.message;
-                if (msg?.model) model = msg.model;
+                if (msg?.model && (msg.model !== '<synthetic>' || model === 'Claude')) {
+                  model = msg.model;
+                }
                 const texts: string[] = [];
                 let hasToolUse = false;
                 if (typeof msg?.content === 'string') {
@@ -1891,12 +1911,13 @@ export class HistoryService {
                 const isLocalCmd = /^(?:<command-name>|<local-command-|<system-reminder>|This session is being continued from a previous conversation)/i.test(
                   rawJoined
                 );
+                const bestTitle = customTitle || aiTitle || firstUser || sid;
                 if (o.type === 'user' && joined && !o.isMeta && !o.isSidechain && !isLocalCmd) {
                   if (!firstUser) firstUser = joined.slice(0, 110);
                   pending = true;
                   pendingDate = d;
                   if (!sinceDate || d >= sinceDate) {
-                    const b = getBucket(d, 'claude', sid, firstUser || sid, ws, model);
+                    const b = getBucket(d, 'claude', sid, customTitle || aiTitle || firstUser || sid, ws, model);
                     if (!b.samplePrompt) b.samplePrompt = joined;
                     if (tsMs > b.lastTsMs) {
                       b.lastTsMs = tsMs;
@@ -1906,13 +1927,16 @@ export class HistoryService {
                   }
                 } else if (o.type === 'assistant') {
                   const u = msg?.usage;
-                  const rawInp = Number(u?.input_tokens ?? 0) || 0;
-                  const cw = Number(u?.cache_creation_input_tokens ?? 0) || 0;
-                  const outp = Number(u?.output_tokens ?? 0) || 0;
-                  const cache = Number(u?.cache_read_input_tokens ?? 0) || 0;
+                  const msgId = typeof msg?.id === 'string' ? msg.id : '';
+                  const countUsage = Boolean(u) && (!msgId || !seenMsgIds.has(msgId));
+                  if (countUsage && msgId) seenMsgIds.add(msgId);
+                  const rawInp = countUsage ? Number(u?.input_tokens ?? 0) || 0 : 0;
+                  const cw = countUsage ? Number(u?.cache_creation_input_tokens ?? 0) || 0 : 0;
+                  const outp = countUsage ? Number(u?.output_tokens ?? 0) || 0 : 0;
+                  const cache = countUsage ? Number(u?.cache_read_input_tokens ?? 0) || 0 : 0;
                   const tot = rawInp + cw + outp + cache;
                   if (!sinceDate || d >= sinceDate) {
-                    const b = getBucket(d, 'claude', sid, firstUser || sid, ws, model);
+                    const b = getBucket(d, 'claude', sid, bestTitle, ws, model);
                     b.tokensTotal += tot;
                     b.estimatedCostUsd += estimateModelCostUsd(model, rawInp, outp, cache, cw);
                     if (tsMs > b.lastTsMs) {
@@ -1930,8 +1954,16 @@ export class HistoryService {
                 // ignore
               }
             }
+            if (customTitle || aiTitle) {
+              const preferred = customTitle || aiTitle;
+              for (const b of dayMap.values()) {
+                if (b.runtime === 'claude' && b.sessionId === sid) {
+                  b.title = preferred;
+                }
+              }
+            }
             if (pending && pendingDate && (!sinceDate || pendingDate >= sinceDate)) {
-              const b = getBucket(pendingDate, 'claude', sid, firstUser || sid, ws, model);
+              const b = getBucket(pendingDate, 'claude', sid, customTitle || aiTitle || firstUser || sid, ws, model);
               if (b.lastConclusion || b.tokensTotal > 0) {
                 b.turnsCompleted = Math.max(b.turnsCompleted, 1);
               }

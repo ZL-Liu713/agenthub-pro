@@ -722,23 +722,26 @@ if os.path.isdir(claude_projects):
 claude_files.sort(key=lambda x: x[1], reverse=True)
 for fp, mt in claude_files[:35]:
     ext_id = os.path.splitext(os.path.basename(fp))[0]
-    head = read_head_lines(fp, 24, 32000)
-    tail = read_tail_lines(fp, 180, 262144)
-    title = None
+    head = read_head_lines(fp, 28, 32000)
+    tail = read_tail_lines(fp, 200, 262144)
+    custom_title = agent_name = ai_title = summary_title = first_user_title = None
     cwd = git_branch = model = last_reply = last_reply_raw = last_role = None
     active_tools = []
     asked_q = False
     ended_final = False
     thinking_active = False
+    waiting_api = False
     last_msg_ts = None
     last_user_ts = None
     tokens = 0
     steps = 0
+    seen_msg_ids = set()
 
     def extract_text_and_tools(msg):
         content = msg.get("content") if isinstance(msg, dict) else None
         texts, tools = [], []
         has_tool_result = False
+        has_thinking = False
         if isinstance(content, str):
             texts.append(content)
         elif isinstance(content, list):
@@ -752,7 +755,9 @@ for fp, mt in claude_files[:35]:
                     tools.append(str(b["name"]))
                 elif bt == "tool_result":
                     has_tool_result = True
-        return "\n".join(texts).strip(), tools, has_tool_result
+                elif bt == "thinking":
+                    has_thinking = True
+        return "\n".join(texts).strip(), tools, has_tool_result, has_thinking
 
     def is_local_claude_meta(txt):
         s = (txt or "").lstrip()
@@ -763,6 +768,30 @@ for fp, mt in claude_files[:35]:
             "This session is being continued from a previous conversation",
         ))
 
+    cmeta = {
+        "cwd": None,
+        "git_branch": None,
+        "custom_title": None,
+        "agent_name": None,
+        "ai_title": None,
+        "summary_title": None,
+    }
+
+    def capture_claude_meta(o):
+        if o.get("cwd"):
+            cmeta["cwd"] = str(o["cwd"])
+        if o.get("gitBranch"):
+            cmeta["git_branch"] = str(o["gitBranch"])
+        ot_m = o.get("type")
+        if ot_m == "custom-title" and o.get("customTitle"):
+            cmeta["custom_title"] = clean_text(o["customTitle"], 110)
+        elif ot_m == "agent-name" and o.get("agentName"):
+            cmeta["agent_name"] = clean_text(o["agentName"], 110)
+        elif ot_m == "ai-title" and o.get("aiTitle"):
+            cmeta["ai_title"] = clean_text(o["aiTitle"], 110)
+        elif ot_m == "summary" and o.get("summary"):
+            cmeta["summary_title"] = clean_text(o["summary"], 110)
+
     for ln in head:
         if not ln.startswith("{"):
             continue
@@ -770,20 +799,15 @@ for fp, mt in claude_files[:35]:
             o = json.loads(ln)
         except Exception:
             continue
-        if not cwd and o.get("cwd"):
-            cwd = str(o["cwd"])
-        if not git_branch and o.get("gitBranch"):
-            git_branch = str(o["gitBranch"])
-        if o.get("type") == "summary" and o.get("summary") and not title:
-            title = clean_text(o["summary"], 110)
-        if o.get("type") == "user" and not title and not o.get("isMeta") and not o.get("isSidechain"):
-            txt, _, _ = extract_text_and_tools(o.get("message") or {})
+        capture_claude_meta(o)
+        if o.get("type") == "user" and not first_user_title and not o.get("isMeta") and not o.get("isSidechain"):
+            txt, _, _, _ = extract_text_and_tools(o.get("message") or {})
             if is_local_claude_meta(txt):
                 continue
             cleaned = clean_text(txt, 110)
             cleaned = re.sub(r"^\[本条是话题内的回复[^\]]*\]\s*", "", cleaned).strip()
             if cleaned and not cleaned.startswith("tool_result"):
-                title = cleaned
+                first_user_title = cleaned
 
     for ln in tail:
         if not ln.startswith("{"):
@@ -792,28 +816,30 @@ for fp, mt in claude_files[:35]:
             o = json.loads(ln)
         except Exception:
             continue
-        if o.get("cwd"):
-            cwd = str(o["cwd"])
-        if o.get("gitBranch"):
-            git_branch = str(o["gitBranch"])
+        capture_claude_meta(o)
         ot = o.get("type")
-        if ot == "summary" and o.get("summary"):
-            title = clean_text(o["summary"], 110)
-        elif ot == "user":
+        if ot == "user":
             if o.get("isMeta") or o.get("isSidechain"):
                 continue
-            txt, _, has_tool_result = extract_text_and_tools(o.get("message") or {})
+            txt, _, has_tool_result, _ = extract_text_and_tools(o.get("message") or {})
             if (not has_tool_result) and (not txt or is_local_claude_meta(txt)):
                 continue
             steps += 1
             last_role = "user"
             ended_final = False
             thinking_active = False
+            waiting_api = False
             msg_ts = parse_iso_ts(o.get("timestamp"))
             if msg_ts is not None:
                 last_msg_ts = max(last_msg_ts, msg_ts) if last_msg_ts is not None else msg_ts
                 if not has_tool_result:
                     last_user_ts = max(last_user_ts, msg_ts) if last_user_ts is not None else msg_ts
+        elif ot == "api-request":
+            if not ended_final:
+                waiting_api = True
+                msg_ts = parse_iso_ts(o.get("timestamp"))
+                if msg_ts is not None:
+                    last_msg_ts = max(last_msg_ts, msg_ts) if last_msg_ts is not None else msg_ts
         elif ot == "assistant":
             if o.get("isSidechain"):
                 continue
@@ -821,11 +847,15 @@ for fp, mt in claude_files[:35]:
             last_role = "assistant"
             msg = o.get("message") or {}
             stop_reason = str(msg.get("stop_reason") or "").strip()
-            if msg.get("model"):
+            if msg.get("model") and (msg.get("model") != "<synthetic>" or not model):
                 model = str(msg["model"])
+            mid = str(msg.get("id") or "")
             u = msg.get("usage") or {}
-            tokens += int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
-            txt, tools, _ = extract_text_and_tools(msg)
+            if u and (not mid or mid not in seen_msg_ids):
+                if mid:
+                    seen_msg_ids.add(mid)
+                tokens += int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+            txt, tools, _, has_thinking = extract_text_and_tools(msg)
             msg_ts = parse_iso_ts(o.get("timestamp"))
             if msg_ts is not None:
                 last_msg_ts = max(last_msg_ts, msg_ts) if last_msg_ts is not None else msg_ts
@@ -834,12 +864,18 @@ for fp, mt in claude_files[:35]:
                 last_reply = clean_text(txt, 280)
             if tools:
                 active_tools = tools
-                asked_q = "AskUserQuestion" in tools
+                asked_q = ("AskUserQuestion" in tools) or ("ExitPlanMode" in tools)
                 ended_final = False
                 thinking_active = False
+                waiting_api = False
+            elif stop_reason == "tool_use" or (has_thinking and not txt and not stop_reason):
+                ended_final = False
+                thinking_active = True
+                waiting_api = False
             else:
                 active_tools = []
                 asked_q = False
+                waiting_api = False
                 if txt or stop_reason in ("end_turn", "stop_sequence", "max_tokens"):
                     ended_final = True
                     thinking_active = False
@@ -851,15 +887,19 @@ for fp, mt in claude_files[:35]:
             active_tools = []
             asked_q = False
             thinking_active = False
+            waiting_api = False
             msg_ts = parse_iso_ts(o.get("timestamp"))
             if msg_ts is not None:
                 last_msg_ts = max(last_msg_ts, msg_ts) if last_msg_ts is not None else msg_ts
         elif ot == "progress":
-            if (not ended_final) and active_tools:
+            if (not ended_final) and (active_tools or waiting_api):
                 msg_ts = parse_iso_ts(o.get("timestamp"))
                 if msg_ts is not None:
                     last_msg_ts = max(last_msg_ts, msg_ts) if last_msg_ts is not None else msg_ts
 
+    cwd = cmeta["cwd"]
+    git_branch = cmeta["git_branch"]
+    title = cmeta["custom_title"] or cmeta["agent_name"] or cmeta["ai_title"] or cmeta["summary_title"] or first_user_title
     effective_ts = last_msg_ts
     age_sec = max(0.0, NOW - effective_ts) if effective_ts is not None else 1e9
     age_min = age_sec / 60.0
@@ -868,9 +908,10 @@ for fp, mt in claude_files[:35]:
         if asked_q and age_min <= 720:
             status = "waiting_input"
         elif (not ended_final) and (
-            (active_tools and age_sec <= 120)
+            (active_tools and age_sec <= 180)
             or (last_role == "user" and age_sec <= 120)
-            or (thinking_active and age_sec <= 45)
+            or (waiting_api and age_sec <= 180)
+            or (thinking_active and age_sec <= 90)
         ):
             status = "running"
         elif age_min <= 1440:
