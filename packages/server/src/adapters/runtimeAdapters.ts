@@ -635,7 +635,7 @@ export function createClaudeAdapter(homeDir = os.homedir()): RuntimeAdapter {
       const procs = processes.filter(
         (p) =>
           /(?:^|[\\/\s"])claude(?:\.exe)?(?:["\s]|$)/i.test(p.command) &&
-          !/claude-teams|orca_entry\.py|claude-agent-view|AgentHub_Pro|agenthub-pro/i.test(p.command)
+          !/claude-teams|orca_entry\.py|AgentHub_Pro|agenthub-pro/i.test(p.command)
       );
       const procMeta = summarizeProcesses(procs);
 
